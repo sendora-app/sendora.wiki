@@ -1,0 +1,1 @@
+Sendora · AGPL-3.0-or-later · [Repository](https://github.com/sendora-app/sendora) · [Report a vulnerability](https://github.com/sendora-app/sendora/security) · [Changelog](https://github.com/sendora-app/sendora/blob/main/CHANGELOG.md)
