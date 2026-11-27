@@ -1,6 +1,6 @@
 How people get accounts in Sendora and how they sign in: local passwords, sessions, two-step verification and external sign-in (Microsoft Entra ID, OpenID Connect, Google, GitHub).
 
-This page is for users and administrators. For the code behind it see [Authentication-Internals](Authentication-Internals). Every setting mentioned here can also be set from the environment or a Kubernetes ConfigMap; see [Configuration](Configuration).
+This page is for users and administrators. In the multi-tenant and Cluster flavours everything here applies per tenant (each organisation has its own accounts, policies and providers); platform administrators are covered under [Platform administrators](#platform-administrators-multi-tenant). For the code behind it see [Authentication-Internals](Authentication-Internals). Every setting mentioned here can also be set from the environment or a Kubernetes ConfigMap; see [Configuration](Configuration).
 
 **Contents**
 
@@ -19,6 +19,7 @@ This page is for users and administrators. For the code behind it see [Authentic
 - [Sessions](#sessions)
 - [Automatic sign-out after inactivity](#automatic-sign-out-after-inactivity)
 - [Two-step verification (MFA)](#two-step-verification-mfa)
+- [Platform administrators (multi-tenant)](#platform-administrators-multi-tenant)
 - [External sign-in](#external-sign-in)
 - [Microsoft Entra ID step by step](#microsoft-entra-id-step-by-step)
 - [OpenID Connect, Google and GitHub](#openid-connect-google-and-github)
@@ -192,6 +193,7 @@ Share passwords keep their own rules.
 - Wrong two-step codes, recovery codes and passkey attempts count towards the same lock, and so does a wrong current password on a profile change or a two-step setup action (also refused while the account is locked). Only a fully successful sign-in (including the second step) resets the counter.
 - An administrator can unlock the account early in Admin → Users (**Unlock local login**). The user list shows *Local login locked until ...* for a locked account.
 - Sign-in through an external provider and sessions that are already signed in are **not** affected by the lock.
+- In the Cluster flavour the lock (like the address blocks) is shared by all replicas.
 
 This is a deliberate trade-off: anyone who knows a username can lock that account's password sign-in for 15 minutes. It is separate from, and complements, the per-address blocking of repeated failures described in [Security-Notes](Security-Notes#blocking-repeated-failed-sign-ins).
 
@@ -220,7 +222,7 @@ To remove an account and its data for good, delete or erase it (see [Compliance 
 
 ## Administrator safeguards
 
-**Step-up re-authentication.** Critical administrator actions need a sign-in or confirmation not older than `admin_stepup_minutes` (default **5**, 1 to 60): deleting or erasing users, changing administrator/auditor roles, creating, changing or deleting sign-in providers, changing security settings, downloading, deleting and restoring backups, and MFA reset requests. The browser asks for the second factor (authenticator code or passkey) or, without one, the password. Administrators who sign in only through a provider and have no second factor sign in at the provider again. Applying a database import also needs the administrator's local password.
+**Step-up re-authentication.** Critical administrator actions need a sign-in or confirmation not older than `admin_stepup_minutes` (default **5**, 1 to 60): deleting or erasing users, changing administrator/auditor roles, creating, changing or deleting sign-in providers, changing security and storage settings, downloading, deleting and restoring backups, MFA reset requests, and key operations under **Admin → Keys** (rotate, retire, convert legacy files and, in the Cluster flavour, the tenant's own key). The browser asks for the second factor (authenticator code or passkey) or, without one, the password. Administrators who sign in only through a provider and have no second factor sign in at the provider again. Applying a database import also needs the administrator's local password.
 
 **Shorter idle time.** Administrator sessions end after `admin_idle_logout_minutes` (default **15**; 0 = same as everyone) of inactivity.
 
@@ -293,7 +295,7 @@ Administrators can add a second sign-in step for **local accounts**. Settings li
 | **Passkeys and security keys (WebAuthn)** | Up to **10** per user: Touch ID, Windows Hello, a phone passkey, YubiKey or another FIDO2 key. The stronger method: it resists phishing sites that relay codes. |
 | **Recovery codes** | **10 one-time codes**, shown **once** at enrolment. Work for both methods. |
 
-Any registered factor satisfies the second step. The TOTP secret and the hashed recovery codes are stored in the encrypted database. SMS and email codes are deliberately **not** offered.
+Any registered factor satisfies the second step. The TOTP secret is additionally encrypted per row in the database ([Encryption](Encryption)); recovery codes are stored only as hashes. SMS and email codes are deliberately **not** offered.
 
 Switch the methods on or off with `mfa_totp_enabled` and `mfa_webauthn_enabled` (both on by default). If no method is enabled, nobody can be required to enrol.
 
@@ -361,7 +363,8 @@ Every change to your factors signs out your account's other sessions.
 - Sendora asks for user verification (PIN, fingerprint) but does not require it. It uses attestation `none` and does **not** check which authenticator model is used; any model is accepted.
 - Supported key types: ES256, EdDSA and RS256.
 - A signature counter that does not increase (a possibly cloned key) is rejected.
-- Registration and sign-in challenges are random, single use, expire after 5 minutes and are kept in memory only. After a restart, simply start the step again.
+- Registration, sign-in and step-up challenges are random, single use and expire after 5 minutes. The server keeps no pending ceremonies: `.../begin` returns a `challenge_id` that carries the ceremony encrypted (AES-256-GCM), and `.../finish` must send it back. In the Cluster flavour a ceremony started on one replica can finish on another, and its single use is enforced across replicas.
+- **API clients (changed in 0.3):** `POST /api/auth/mfa/webauthn/finish` requires the `challenge_id` from `POST /api/auth/mfa/webauthn/begin`, next to the `mfa_token` and the credential. The web app sends it.
 - Failed passkey attempts count towards the password lockout.
 - The passkey verifier is small and built into Sendora. It is tested against a software authenticator and standard signature checks but has **not** been verified against real hardware and browsers in this project. **Try a real passkey or security key, and keep a recovery code, before making MFA mandatory.**
 
@@ -388,11 +391,21 @@ sendora-db mfa-reset \
   -user admin
 ```
 
-This removes all factors and sessions of that user. `-key-file` defaults to the `SENDORA_DB_KEY_FILE` environment variable. The Docker image contains `sendora-db` at `/usr/local/bin/sendora-db`; run it in a separate, offline container against the stopped instance's data.
+This removes all factors and sessions of that user. `-key-file` defaults to the `SENDORA_DB_KEY_FILE` environment variable. For a tenant of a multi-tenant installation point `-source` at `tenants/<id>/sendora.db`, add `-tenant <id>` and use the master key. The Docker image contains `sendora-db` at `/usr/local/bin/sendora-db`; run it in a separate, offline container against the stopped instance's data.
 
 ### MFA audit events
 
 MFA writes `mfa_enrolled`, `mfa_removed`, `mfa_login_ok`, `mfa_failed`, `mfa_reset_requested`, `mfa_reset_confirmed` and `mfa_policy_changed` to the [audit log](Audit-Log) (the old `mfa_reset` action is no longer written). Codes, secrets and credential IDs are never logged.
+
+## Platform administrators (multi-tenant)
+
+In the multi-tenant and Cluster flavours the platform console (`admin.<base domain>`) has its own administrator accounts, separate from every tenant's accounts:
+
+- **An authenticator app is required by default** (`platform_mfa_required`, also `SENDORA_PLATFORM_MFA_REQUIRED`, default `true`). The first administrator enrols TOTP right after the setup code; until then the session can do nothing else. Sign-in is password, then a TOTP code (no reuse of time steps; five failures lock the account for 15 minutes).
+- Switching the requirement off needs a fresh confirmation and is recorded as `platform_mfa_requirement_changed` in the platform audit log; administrators then sign in with their password only. Switching it back on ends the sessions of administrators without an authenticator. Keep it on unless the console is otherwise protected: a stolen platform password controls every tenant.
+- Lost authenticator or password with no other administrator: stop the server and run `sendora-db platform-admin-reset -data-dir <DATA_DIR> -key-file <master key> -user <name> [-mfa] [-password]` (recorded as `platform_admin_offline_reset`).
+
+Details: [Multi-tenant](Multi-Tenant) and [`docs/MULTI-TENANT.md`](https://github.com/sendora-app/sendora/blob/main/docs/MULTI-TENANT.md#5-the-platform-console).
 
 ---
 
@@ -427,7 +440,7 @@ Rules that apply to every provider:
 - Once accounts are linked to a provider, its **type, issuer/tenant and client ID cannot be changed**. Create a new provider instead. Rotating the secret and disabling the provider are supported. Deleting and recreating a provider is not a transparent migration: the new provider has a new ID and existing links do not move.
 - Changing the type, client ID or issuer requires entering the client secret again, so a stored secret is never sent to a different issuer.
 - Revoking a user at the provider does not immediately end a Sendora session that was already issued; it ends at the latest after `provider_session_max_hours` (see [Sessions](#sessions)).
-- Discovery and token requests time out after 5 seconds, follow at most 3 redirects and refuse loopback, link-local and cloud-metadata addresses (private ranges stay allowed). They do not use `HTTP_PROXY`/`HTTPS_PROXY`.
+- Discovery and token requests time out after 5 seconds, follow at most 3 redirects and refuse loopback, link-local and cloud-metadata addresses (private ranges stay allowed, except for a tenant's providers in multi-tenant mode unless the platform allows private targets for that tenant). They do not use `HTTP_PROXY`/`HTTPS_PROXY`.
 - Registration domains do not apply to external providers.
 - Automated tests use a simulated provider. They do not replace testing your real registration, redirect URI, tenant policies and secret lifecycle.
 

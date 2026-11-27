@@ -1,4 +1,4 @@
-One Sendora process can serve many organisations ("tenants") since 0.2.0, each on its own subdomain or custom domain, with its own users, settings, branding, SMTP server, sign-in providers, storage, shares, audit log and backups. Multi-tenancy is **optional**: without it Sendora runs exactly as a single-tenant installation.
+One Sendora process can serve many organisations ("tenants") since 0.2.0, each on its own subdomain or custom domain, with its own users, settings, branding, SMTP server, sign-in providers, storage, shares, audit log and backups. Multi-tenancy is **optional**: without it Sendora runs exactly as a single-tenant installation. Since 0.3.0 this is the **Community multi-tenant** flavour (`SENDORA_FLAVOUR=multi`, or `SENDORA_MULTI_TENANT=true`) of the one Sendora image; the Cluster flavour (several replicas on Kubernetes with PostgreSQL, preview) is described in [`docs/CHOOSING-A-FLAVOUR.md`](https://github.com/sendora-app/sendora/blob/main/docs/CHOOSING-A-FLAVOUR.md) and [`docs/cluster/QUICKSTART.md`](https://github.com/sendora-app/sendora/blob/main/docs/cluster/QUICKSTART.md).
 
 See also: [Storage backends](Storage-Backends) · [Configuration](Configuration#multi-tenant-mode) · [Kubernetes deployment](Kubernetes-Deployment#multi-tenant-deployment) · [Security notes](Security-Notes) · the full reference [`docs/MULTI-TENANT.md`](https://github.com/sendora-app/sendora/blob/main/docs/MULTI-TENANT.md)
 
@@ -43,7 +43,7 @@ Every organisation has its own host name. The platform looks only at the host na
 | Kept separate per organisation | What that means |
 |---|---|
 | Database | Each organisation has its own encrypted database file. |
-| Encryption keys | Each database has its own key, derived from the platform's master key. A link, sign-in session or file of one organisation does not work in another. |
+| Encryption keys | Each database has its own key, derived from the platform's master key, and its own data keys for column and file encryption, which the organisation can rotate. A link, sign-in session or file of one organisation does not work in another. |
 | Files | Stored apart and encrypted with the organisation's own key, also when several organisations share one bucket. |
 | Audit log | Each organisation has its own tamper-evident audit log; the platform has a separate one for console actions. |
 | Settings and look | Branding, themes, email texts, policies, quotas and languages. |
@@ -59,6 +59,7 @@ Every organisation has its own host name. The platform looks only at the host na
 | Quotas, storage limits, custom domains | The organisation's audit records |
 | Which kind of storage an organisation uses ("Own storage (Azure)") and how much | The organisation's own bucket, account names or keys; it can neither change nor test them |
 | Suspend, resume or delete an organisation | Sign in as an organisation's user |
+| Key management: each organisation's key mode, key fingerprint, last rotation and running key jobs; force a rotation of the data keys of one or all organisations (step-up and a written reason) | Key material of any kind |
 
 Every console action is recorded in the platform audit log, and actions that affect an organisation also appear in that organisation's own audit log, so the organisation can see what the platform did. Note: whoever runs the server and holds the master key can technically decrypt everything with offline tools. Multi-tenancy separates organisations from each other and from the console, not from the operator of the server.
 
@@ -96,7 +97,7 @@ Files are always encrypted by Sendora before they are stored. With object storag
 
 | Limit | Meaning |
 |---|---|
-| One process | All organisations are served by one Sendora process on one server or pod. There is no clustering or failover; scale by giving the server more CPU and memory. |
+| One process | All organisations are served by one Sendora process on one server or pod. This flavour has no clustering or failover; scale by giving the server more CPU and memory. Several replicas need the Cluster flavour (preview), which starts fresh: there is no migration from SQLite to Cluster. |
 | SQLite | Each organisation's database is a single file with one writer at a time; very busy organisations can slow others down. Quotas limit users and storage, not traffic. |
 | One master key | Losing the master key means losing every organisation. Keep a protected copy off the server. |
 | Certificates | Sendora does not issue certificates itself; your ingress or proxy does. |
@@ -129,7 +130,7 @@ The file named by `SENDORA_DB_KEY_FILE` is the **master key**. In multi-tenant m
 |---|---|
 | Platform database | `HKDF-SHA256(master, info = "sendora/v1/platform-db")` |
 | Tenant database | `HKDF-SHA256(master, info = "sendora/v1/tenant-db/<tenant id>")`, tenant ID = 128 random bits |
-| Inside a tenant | File keys, the audit chain key, the token signing secret and all HMAC keys follow from the tenant's own database key, as in single-tenant mode. `JWT_SECRET` and `APP_URL` are ignored. |
+| Inside a tenant | As in single-tenant mode: a key-encryption key derived from the tenant's database key wraps the tenant's random, versioned data keys (`data`, `index`, `secrets`, `audit-enc`, `files`, `audit-mac`) for column encryption, blind indexes, share files and the audit chain. The token signing secret and all HMAC keys are random values in the tenant's own database. `JWT_SECRET` and `APP_URL` are ignored. |
 
 | Consequence | |
 |---|---|
@@ -163,7 +164,7 @@ A new multi-tenant installation (to convert an existing one, see [Conversion wiz
 | Step | What to do |
 |---|---|
 | 1. DNS and TLS | A wildcard record and certificate for `*.<base domain>` (see [DNS and wildcard TLS](#dns-and-wildcard-tls)). |
-| 2. Start | `SENDORA_MULTI_TENANT=true`, `SENDORA_BASE_DOMAIN=sendora.example.com`, `SENDORA_DB_KEY_FILE`, `SENDORA_TRUSTED_PROXIES` and, once, `SENDORA_DB_INITIALIZE=true` to create `platform.db`. |
+| 2. Start | `SENDORA_FLAVOUR=multi` (or `SENDORA_MULTI_TENANT=true`), `SENDORA_BASE_DOMAIN=sendora.example.com`, `SENDORA_DB_KEY_FILE`, `SENDORA_TRUSTED_PROXIES` and, once, `SENDORA_DB_INITIALIZE=true` to create `platform.db`. |
 | 3. First platform administrator | The log shows `platform console setup code: XXXX-XXXX-XXXX`. Open `https://admin.<base domain>`, enter the code, choose a username and password (at least 12 characters, screened), then enrol an authenticator app. |
 | 4. Platform settings | Optionally the platform SMTP server (default for tenants without their own), the default storage (platform bucket) and *Storage for new tenants*. |
 | 5. First tenant | *Create tenant*: subdomain, name, first administrator's email and username, quotas and storage offer. The administrator gets a "choose your password" link (7 days) by mail, or the console shows it once. |
@@ -173,7 +174,8 @@ A new multi-tenant installation (to convert an existing one, see [Conversion wiz
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SENDORA_MULTI_TENANT` | unset | `true` enables multi-tenant mode (`false` forces single-tenant). |
+| `SENDORA_FLAVOUR` | unset | `multi` selects this flavour (`single` forces single-tenant). Without it the mode is detected as in 0.2. Contradictory values (for example `SENDORA_FLAVOUR=single` with `SENDORA_MULTI_TENANT=true`) stop the start. |
+| `SENDORA_MULTI_TENANT` | unset | `true` enables multi-tenant mode (`false` forces single-tenant); an alias of `SENDORA_FLAVOUR=multi`. |
 | `SENDORA_BASE_DOMAIN` | required | Platform host name, optionally with `:port` used only in generated URLs. |
 | `SENDORA_PLATFORM_SETUP_CODE` | generated | Fixed one-time code for the first platform administrator. |
 | `SENDORA_TENANT_IDLE_MINUTES` | `15` | Close an idle tenant after this many minutes (1–1440). |
@@ -186,6 +188,7 @@ A new multi-tenant installation (to convert an existing one, see [Conversion wiz
 | `SENDORA_NEW_TENANT_STORAGE_OFFER` | `none` | Storage provided to new tenants: `none`, `platform` or `local`. |
 | `SENDORA_PLATFORM_MFA_REQUIRED` | `true` | Platform administrators must use an authenticator app. |
 | `SENDORA_RESTART_MODE` | `exec` | *Restart now*: `exec` (re-execute itself) or `exit` (exit code 75 for a supervisor). |
+| `SENDORA_KEY_OPS_PER_HOUR` | `10` | Key operations a tenant may start per hour; the platform administrators' forced rotations have their own budget of the same size, per administrator. |
 
 Every other `SENDORA_<SETTING>` variable applies to **every** tenant and is read-only in each tenant's admin screen: use it for platform-wide policy (for example `SENDORA_MFA_POLICY=required`). `SENDORA_STORAGE_*`, `APP_URL` and `JWT_SECRET` are ignored. All platform settings can also be changed in the console unless set by a variable (a changed base domain applies after a restart). Full list: [Configuration](Configuration#multi-tenant-mode).
 
@@ -200,12 +203,13 @@ Every other `SENDORA_<SETTING>` variable applies to **every** tenant and is read
 | Quotas | Maximum users (enforced by a database trigger in the tenant) and the storage limit (see below). |
 | Domains | Custom domains with a DNS TXT record `_sendora-challenge.<domain>` = `sendora-verify=<token>`; only verified domains are routed; one can be made primary. |
 | Storage | The platform default storage and, per tenant, the platform's decision and the kind and usage of the tenant's storage (see below). |
+| Key management | Per tenant the key mode, key fingerprint, last rotation, old versions kept and running key jobs. *Rotate* forces a rotation of the `data`, `index`, `secrets` and `files` keys of one tenant or of all tenants, for example after an incident (step-up, written reason, recorded in the platform and the tenant audit log, limited by `SENDORA_KEY_OPS_PER_HOUR`). The operator never sees key material. |
 | Network targets | Per tenant, *Allow private network targets* switches the SSRF guard off for that tenant (fresh confirmation, audited in both logs). |
 | Platform settings | Base domain (host and port; stored for the next start unless `SENDORA_BASE_DOMAIN` is set), SMTP, storage, MFA requirement, idle and maintenance timing, *Restart now*. |
 | Administrators | Add, remove, reset another administrator's authenticator (fresh confirmation; the last administrator cannot be removed). Change your own password under *My account*. |
 | Platform audit log | Tamper-evident, with chain verification. |
 
-**What the console never shows**: tenant users, shares, file names, files, the tenant's audit records or the configuration of a tenant's own storage. Counts (users, stored bytes) are the only tenant data it reads. Actions that affect a tenant (created, suspended, resumed, quota, domains, storage, network targets) are also recorded in the tenant's own audit log with the role `platform_admin`.
+**What the console never shows**: tenant users, shares, file names, files, the tenant's audit records or the configuration of a tenant's own storage. Counts (users, stored bytes) are the only tenant data it reads. Actions that affect a tenant (created, suspended, resumed, quota, domains, storage, network targets, forced key rotations) are also recorded in the tenant's own audit log with the role `platform_admin`.
 
 ### Platform MFA requirement
 
@@ -274,7 +278,7 @@ The mode is decided as `SENDORA_MULTI_TENANT` > `sendora-mode.json` > single-ten
 | Property | |
 |---|---|
 | Resumable | Progress is kept in `DATA_DIR/tenant-import.json`; running the command again continues. |
-| Legacy root | The imported tenant keeps the old key as the root of its file and audit keys (`key_mode = legacy`), so no file is rewritten and the audit chain stays verifiable. A different old key is stored in the encrypted platform database. |
+| Files and audit chain | The database is re-keyed, but the keys that protect the share files and the audit chain are carried into the tenant's new keyring unchanged, so no file is rewritten and the chain stays verifiable. The old key is kept as the tenant's *legacy root* (`key_mode = legacy`) only for files written by 0.2, which are refused until `sendora-db files-reencrypt` (or Admin → Keys → *Convert legacy files*) converts them. A different old key is stored in the encrypted platform database. |
 | Sessions | Survive only when `JWT_SECRET` was not used. |
 | Links | Keep the old host name working as a custom domain (made primary if wanted). |
 | Checking a tenant | `sendora-db verify-files` and `audit-verify` with `-tenant <id> -legacy-root` (plus `-source-key-file <old key>` for a copied tenant). |
@@ -296,23 +300,29 @@ Moving an installation to another host, step by step:
 | DNS | A wildcard record `*.sendora.example.com` (covers `admin.`) pointing to the ingress. Custom domains need their own record (CNAME to the platform) plus the TXT verification record. |
 | TLS | A wildcard certificate for `*.sendora.example.com` needs a DNS-01 challenge (cert-manager example below). Custom domains get their own certificate (HTTP-01 works). Sendora does not issue certificates. |
 | Ingress | Must pass the original `Host` (or `X-Forwarded-Host`); the proxy addresses must be in `SENDORA_TRUSTED_PROXIES`. |
-| Example | [`deploy/kubernetes-multi-tenant.yaml`](https://github.com/sendora-app/sendora/blob/main/deploy/kubernetes-multi-tenant.yaml): wildcard Ingress and TLS, ConfigMap, one replica, and NetworkPolicies (replace the ingress-controller namespace placeholder). See [Kubernetes deployment](Kubernetes-Deployment#multi-tenant-deployment). |
+| Example | [`deploy/kubernetes-multi-tenant.yaml`](https://github.com/sendora-app/sendora/blob/main/deploy/kubernetes-multi-tenant.yaml): wildcard Ingress and TLS, ConfigMap, one replica. NetworkPolicies are in [`deploy/networkpolicy-multi-tenant.yaml`](https://github.com/sendora-app/sendora/blob/main/deploy/networkpolicy-multi-tenant.yaml), applied separately when your CNI enforces NetworkPolicy (replace the ingress-controller namespace placeholder). The Helm chart `deploy/helm/sendora` also covers this flavour. See [Kubernetes deployment](Kubernetes-Deployment#multi-tenant-deployment). |
 
 ```yaml
 apiVersion: cert-manager.io/v1
 kind: Certificate
-metadata: { name: sendora-wildcard, namespace: sendora }
+metadata:
+  name: sendora-wildcard
+  namespace: sendora
 spec:
   secretName: sendora-wildcard-tls
-  dnsNames: ["sendora.example.com", "*.sendora.example.com"]
-  issuerRef: { name: letsencrypt-dns01, kind: ClusterIssuer }
+  dnsNames:
+    - "sendora.example.com"
+    - "*.sendora.example.com"
+  issuerRef:
+    name: letsencrypt-dns01
+    kind: ClusterIssuer
 ```
 
 ## Security and isolation
 
 | Control | What it does |
 |---|---|
-| Separate databases and keys | Each tenant has its own SQLCipher database with an HKDF-derived key; tokens, cookies, links and files never cross tenants (tested). |
+| Separate databases and keys | Each tenant has its own SQLCipher database with an HKDF-derived key, plus its own column and file keys; tokens, cookies, links and files never cross tenants (tested). The platform database encrypts its secrets per column as well. |
 | Host routing | Unknown hosts get an identical 404, so hosts cannot be used to find tenants; `X-Forwarded-Host` only from trusted proxies. |
 | Console privacy | The console reads counts only; tested by `TestMTNewTenantWithoutStorageAndConsolePrivacy`. |
 | SSRF guard | Servers a tenant administrator configures (SMTP, OIDC issuers, audit webhook and syslog, own storage endpoint) must not resolve to loopback, private (RFC 1918, ULA), link-local (including `169.254.169.254`), CGNAT, multicast or other special addresses, also inside IPv4-mapped, NAT64 or 6to4 addresses, nor to internal names (`localhost`, `.local`, `.internal`, `.svc`, `.cluster.local`, ...). Checked when saved and on **every connection** after DNS resolution, so DNS rebinding and redirects cannot get around it. Platform-provided targets are not affected; the platform can allow private targets per tenant. |
@@ -332,10 +342,26 @@ spec:
 |---|---|
 | Platform administrator lost the authenticator or password, no other administrator | Stop the server, then `sendora-db platform-admin-reset -data-dir /data -key-file <master key> -user <name> [-mfa] [-password]`. `-mfa` removes the authenticator; `-password` prints a temporary password that only allows choosing a new one. The account is unlocked, its sessions end, and `platform_admin_offline_reset` is recorded. |
 | Another administrator lost the authenticator | A platform administrator resets it in the console (fresh confirmation). |
-| Restore one tenant | Stop the process, replace `tenants/<id>/sendora.db` with a backup from `tenants/<id>/backups/` (check it first with `sendora-db verify -source <backup> -tenant <id>`), remove the `-wal`/`-shm` files, start again. |
+| Restore one tenant | Stop the process, replace `tenants/<id>/sendora.db` with a backup from `tenants/<id>/backups/` (check it first with `sendora-db verify -source <backup> -tenant <id>`), remove the `-wal`/`-shm` files, start again. A backup made by 0.2 must first be converted with `sendora-db upgrade-encryption ... -tenant <id>` (see [Upgrading a multi-tenant installation to 0.3](#upgrading-a-multi-tenant-installation-to-03)). |
 | Full platform backup | The whole `DATA_DIR` (platform database plus all tenant directories, taken while stopped or from a consistent snapshot) **plus the master key**. |
 | Failed conversion | The server starts single-tenant unchanged; read the error in Admin → Multi-tenant and the log, fix it and schedule again. |
 | Interrupted `tenant-import` | Run the same command again, or `-abort`. |
+
+## Tenant keys
+
+Each tenant's administrators rotate the tenant's own data keys under **Admin → Keys** (or offline with `sendora-db rotate-key ... -tenant <id>`); the platform administrator can force the same rotation from the console's *Key management* tab. A tenant that holds its own key-encryption key is a Cluster-only feature. Details: [`docs/MULTI-TENANT.md`](https://github.com/sendora-app/sendora/blob/main/docs/MULTI-TENANT.md#12-rotating-a-tenants-data-keys) and [`docs/ENCRYPTION.md`](https://github.com/sendora-app/sendora/blob/main/docs/ENCRYPTION.md).
+
+## Upgrading a multi-tenant installation to 0.3
+
+A 0.2 platform database and 0.2 tenant databases are refused by 0.3 until they are converted. With the server stopped and after a full backup (the whole `DATA_DIR` plus the master key):
+
+| Step | Command |
+|---|---|
+| 1. Platform database | `sendora-db upgrade-encryption -platform -data-dir /data -key-file <master key>` |
+| 2. Every tenant | `sendora-db upgrade-encryption -source /data/tenants/<id>/sendora.db -data-dir /data/tenants/<id> -key-file <master key> -tenant <id>` (add `-legacy-root`, and `-source-key-file <old key>` if needed, for an imported tenant) |
+| 3. Share files of every tenant | `sendora-db files-reencrypt` with the same flags, or the tenant's administrator uses Admin → Keys → *Convert legacy files* after the start. Files written by 0.2 answer 503 until then. |
+
+Each conversion writes a safety copy next to the database first; delete them after checking. The audit chain written by 0.2 does not verify afterwards. Full upgrade notes: [Upgrades and backups](Upgrades-and-Backups#upgrading-to-030).
 
 ## Limits
 

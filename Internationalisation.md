@@ -10,11 +10,13 @@ There are two independent translation systems:
 |---|---|---|
 | Key | the English text itself | mail event + language code |
 | Bundled languages | en, nl, de, fr, es (in the frontend bundle) | en, nl, de, fr, es (`MailLanguages` in `internal/store/mail_defaults.go`) |
-| Runtime additions | Admin → Languages, JSON import, stored in table `ui_translations` | Admin → Email templates, JSON bundle import, stored as settings rows |
+| Runtime additions | Admin → Languages, JSON import, stored in table `ui_translations` of the (tenant) database | Admin → Email templates, JSON bundle import, stored as settings rows (values encrypted per row like every setting) |
 | Lookup | in the browser | in Go when a mail is sent |
 | Limit | 32 stored dictionaries | 32 email languages |
 
 A user's interface language (`ui_language`) and email language are separate preferences.
+
+The platform console of the multi-tenant flavours (`web/src/platform/PlatformApp.vue`) uses the same `t()`/`tr()` helpers and bundled dictionaries; the extractor covers it because it scans all of `web/src`. The console's language menu offers the built-in languages (`builtinLanguages`).
 
 ## Interface translation
 
@@ -157,7 +159,7 @@ The browser builds complete export files itself (`buildExport()`: every known ke
 
 - Events: `share_created`, `share_downloaded`, `share_expiring`, `password_reset`, `verify_email`, `reverse_invite`, `reverse_completed`, `welcome`, and since 0.1.5 `admin_password_reset`, `account_email_changed_notice`, `mfa_reset_requested`, `mfa_reset_done`, `password_changed`, `mfa_factor_changed`, `recovery_codes_regenerated`, `new_signin`, `password_expiry_warning` (`MailEvents`, `internal/store/mail_defaults.go`; defaults for en/nl/de/fr/es in `mail_security_defaults.go`, `mail_account_defaults.go`, `mail_password_defaults.go`).
 - Defaults per built-in language: `MailDefaults()` in `internal/store/mail_defaults.go`; the administrator test mail text: `TestMailText()`. Upgrades add missing rows and never overwrite templates an administrator changed (`migrateMailLocalization`, tested in `internal/store/mail_defaults_test.go`).
-- Storage: settings rows `subj_<event>_<code>` and `tpl_<event>_<code>`; languages in table `mail_languages`.
+- Storage: settings rows `subj_<event>_<code>` and `tpl_<event>_<code>` (group `email_templates`, values sealed); languages in table `mail_languages`. The SQL is in the database adapters (`internal/adapters/sqlite/mail.go` and its PostgreSQL counterpart).
 - Templates allow only simple `{{.Variable}}` actions, subject ≤ 500 bytes and one line, body ≤ 64 KiB (`validateMailTemplate` in `internal/app/mail.go`).
 - Custom languages: `POST /api/email-languages` (`createMailLanguage`, `internal/app/mail_languages.go`) creates empty rows for every event; limit 32 ("maximum 32 email languages").
 

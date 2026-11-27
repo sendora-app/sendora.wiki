@@ -30,22 +30,23 @@ The repository folder [`custom-translations/`](https://github.com/sendora-app/se
 
 | Folder | Code | Language | Interface file | Email file |
 |---|---|---|---|---|
-| [`de/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/de) | `de` | Deutsch (the built-in German is complete since 0.2.0; this file is an alternative) | all texts | — (built in) |
-| [`fr/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/fr) | `fr` | Français (the built-in French is complete since 0.2.0; this file is an alternative) | all texts | — (built in) |
-| [`es/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/es) | `es` | Español (the built-in Spanish is complete since 0.2.0; this file is an alternative) | all texts | — (built in) |
-| [`it/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/it) | `it` | Italiano | all texts | all 8 events |
-| [`pt-br/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/pt-br) | `pt-br` | Português (Brasil) | all texts | all 8 events |
-| [`pl/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/pl) | `pl` | Polski | all texts | all 8 events |
-| [`ja/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/ja) | `ja` | 日本語 (Japanese) | all texts | all 8 events |
-| [`fy/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/fy) | `fy` | Frysk (West Frisian) | all texts | all 8 events |
-| [`eo/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/eo) | `eo` | Esperanto | all texts | all 8 events |
-| [`en-pirate/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/en-pirate) | `en-pirate` | Pirate English (just for fun) | all texts | all 8 events |
-| [`tlh/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/tlh) | `tlh` | tlhIngan Hol (Klingon, just for fun) | all texts | all 8 events |
+| [`de/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/de) | `de` | Deutsch (an alternative to the built-in German) | partial | — (built in) |
+| [`fr/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/fr) | `fr` | Français (an alternative to the built-in French) | partial | — (built in) |
+| [`es/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/es) | `es` | Español (an alternative to the built-in Spanish) | partial | — (built in) |
+| [`it/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/it) | `it` | Italiano | partial | the 8 original events |
+| [`pt-br/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/pt-br) | `pt-br` | Português (Brasil) | partial | the 8 original events |
+| [`pl/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/pl) | `pl` | Polski | partial | the 8 original events |
+| [`ja/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/ja) | `ja` | 日本語 (Japanese) | partial | the 8 original events |
+| [`fy/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/fy) | `fy` | Frysk (West Frisian) | partial | the 8 original events |
+| [`eo/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/eo) | `eo` | Esperanto | partial | the 8 original events |
+| [`en-pirate/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/en-pirate) | `en-pirate` | Pirate English (just for fun) | partial | the 8 original events |
+| [`tlh/`](https://github.com/sendora-app/sendora/tree/main/custom-translations/tlh) | `tlh` | tlhIngan Hol (Klingon, just for fun) | partial | the 8 original events |
 
 Notes:
 
-- **`de`, `fr`, `es`:** the built-in dictionaries do not cover every text yet; untranslated texts fall back to English. Importing these files stores overrides for the built-in language so every text is translated. Their emails are already built in, so there is no email file.
-- Dutch (`nl`) is built in with an almost complete dictionary; there is no file for it.
+- **Coverage:** the interface files do not cover every text of 0.3.0; among others the texts added in 0.3.0 (for example Admin → Keys and the platform console's key management) are missing. Missing texts fall back to the built-in text or English. The email files contain the eight original events; the optional events (welcome and account-security mails) keep their English text until you translate them in Admin → Email templates.
+- **`de`, `fr`, `es`:** the built-in dictionaries are partial; untranslated texts fall back to English. Importing these files stores overrides for the built-in language. Their emails are already built in, so there is no email file.
+- English and Dutch (`nl`) are built in with complete dictionaries; there is no file for Dutch.
 - An automated test checks that every file in the folder only uses known texts and keeps all placeholders.
 - **Quality:** these translations are machine-assisted (Klingon and Pirate English are playful examples) and have **not been reviewed by native speakers**. Review them before production use.
 - They contain no personal or deployment-specific data and are released under the project's license.
@@ -112,7 +113,7 @@ Imports and deletions are recorded in the [audit log](Audit-Log) (language code 
 
 ## Translating the emails
 
-Email texts are edited per language and per event under **Admin → Email templates**: add a language, translate the eight events in the editor (or export, translate offline and import JSON), preview and send yourself a test. Placeholders look like `{{.Code}}`, `{{.URL}}` or `{{.ShareName}}` and must be kept exactly.
+Email texts are edited per language and per event under **Admin → Email templates**: add a language, translate the seventeen events in the editor (or export, translate offline and import JSON), preview and send yourself a test. Placeholders look like `{{.Code}}`, `{{.URL}}` or `{{.ShareName}}` and must be kept exactly.
 
 The full guide, including all variables, limits and the import rules, is in [Email and Notifications → Email templates and languages](Email-and-Notifications#email-templates-and-languages).
 
@@ -153,7 +154,7 @@ The full guide, including all variables, limits and the import rules, is in [Ema
 ```
 
 - `format` must be `sendora-email-templates` and `version` must be `1`.
-- `templates` must contain all events: `share_created`, `share_downloaded`, `share_expiring`, `password_reset`, `verify_email`, `reverse_invite`, `reverse_completed`, and optionally `welcome`. (The example above is shortened.)
+- `templates` must contain `share_created`, `share_downloaded`, `share_expiring`, `password_reset`, `verify_email`, `reverse_invite` and `reverse_completed`; `welcome` and the nine account-security events are optional and keep their current text when missing. (The example above is shortened.)
 - Each event has a `subject` and a `body`. Keep `{{.Variable}}` placeholders unchanged.
 
 ## Making your own language

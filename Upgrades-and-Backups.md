@@ -16,6 +16,7 @@ This page is for administrators. For the database schema and migrations see [Dat
 - [Offline plaintext-to-SQLCipher migration](#offline-plaintext-to-sqlcipher-migration)
 - [Moving between local and Docker storage](#moving-between-local-and-docker-storage)
 - [Upgrades](#upgrades)
+- [Upgrading to 0.3.0](#upgrading-to-030)
 - [Upgrading to 0.2.0](#upgrading-to-020)
 - [Backups with object storage and multi-tenancy](#backups-with-object-storage-and-multi-tenancy)
 - [Upgrading to 0.1.5](#upgrading-to-015)
@@ -31,7 +32,8 @@ All state lives in `DATA_DIR` (in the container: `/data`). Accounts survive rest
 
 | Path | Contents |
 | --- | --- |
-| `sendora.db` | The SQLCipher-encrypted database: accounts, bcrypt password hashes, settings, provider links and secrets, share and file metadata, tokens, download history, mail queue, audit log |
+| `sendora.db` | The SQLCipher-encrypted database: accounts, bcrypt password hashes, settings, provider links and secrets, share and file metadata, tokens, download history, mail queue, audit log. Since 0.3.0 personal data, names and secrets are also encrypted per column, and the database holds its own key log and wrapped data keys |
+| `sendora.db.pre-column-encryption-*`, `sendora.db.pre-key-rotation-*` | Safety copies written by `sendora-db upgrade-encryption` and `sendora-db rotate-key`; remove them once you have checked the installation |
 | `sendora.db-wal`, `sendora.db-shm` | SQLite write-ahead log and coordination files, when present |
 | `shares/<share id>/` | The published files, one folder per share (with an [object store](Storage-Backends) only empty folders; the files are in the bucket) |
 | `uploads/` | Parts of uploads that are not finished yet |
@@ -55,6 +57,8 @@ SQLCipher encrypts:
 - the database, including secrets held in it (SMTP password, provider secrets, MFA secrets),
 - the page contents of the write-ahead log,
 - database backups made by current versions.
+
+Since 0.3.0 values inside the database are encrypted a second time, per column and per row (AES-256-GCM), under data keys that the administrator can rotate (Admin → Keys). See [Encryption](Encryption) and [`docs/ENCRYPTION.md`](https://github.com/sendora-app/sendora/blob/main/docs/ENCRYPTION.md).
 
 SQLCipher does **not** encrypt:
 
@@ -143,7 +147,8 @@ Startup runs schema migrations and maintenance, so keep an untouched pre-upgrade
 ### Step 1: Check
 
 1. Choose an **encrypted** Sendora backup (`.db`, at most 4 GiB). Unencrypted SQLite files are refused.
-2. If the backup was made with a **different key**, note that the database is re-encrypted with this server's key, but **share files that were stored encrypted stay tied to the key they were uploaded with** (see [Encryption](Encryption#backups-moving-and-keys)). Moving an instance to a server with a different key makes those files unreadable. Enter that key (64 hexadecimal characters) or upload its 32-byte key file. The key is used only for this check, is never stored or logged, and the data is re-encrypted with this server's key.
+2. If the backup was made with a **different key**, enter that key (64 hexadecimal characters) or upload its 32-byte key file. The key is used only for this check and is never stored or logged. The database is re-encrypted with this server's key; the keys that protect the share files and the audit chain are carried over, so files written by 0.3 stay readable once you copy them over (see [Encryption](Encryption#backups-moving-and-keys)).
+   A backup made by **0.2** is a 0.2 database: restore it offline and convert it as described in [Upgrading to 0.3.0](#upgrading-to-030) instead of importing it here.
 3. Sendora verifies the file completely without touching the live database, and shows a review.
 
 The check refuses a file that:
@@ -255,7 +260,7 @@ Neither changing `DATA_DIR` nor any manifest copies data for you.
 
 ## Upgrades
 
-Database migrations run automatically at startup and only add tables or columns. **Rolling back to an older version after an upgrade is not supported** once new columns exist; restore the backup taken before the upgrade instead.
+Database migrations run automatically at startup and only add tables or columns. The upgrade from 0.2 to 0.3 additionally needs an offline conversion, see [Upgrading to 0.3.0](#upgrading-to-030). **Rolling back to an older version after an upgrade is not supported** once new columns exist; restore the backup taken before the upgrade instead.
 
 ### Before every upgrade
 
@@ -274,7 +279,7 @@ See [Docker-Deployment](Docker-Deployment).
 
 ### Docker Compose
 
-The Compose files in [`deploy/compose/`](https://github.com/sendora-app/sendora/blob/main/deploy/compose/README.md) use the published image. Set the new version in `.env` (`SENDORA_VERSION=0.2.0`), then:
+The Compose files in [`deploy/compose/`](https://github.com/sendora-app/sendora/blob/main/deploy/compose/README.md) use the published image. Set the new version in `.env` (`SENDORA_VERSION=0.3.0`), then:
 
 ```sh
 docker compose pull
@@ -290,6 +295,8 @@ The development `docker-compose.yml` in the repository root builds from source: 
 2. With the `Recreate` strategy the old pod stops before the new one starts.
 3. Watch the start: `kubectl -n sendora rollout status deployment/sendora` and `kubectl -n sendora logs deploy/sendora`.
 
+Since 0.3.0 the example manifests `deploy/kubernetes.yaml` and `deploy/kubernetes-multi-tenant.yaml` no longer contain NetworkPolicies; they are in `deploy/networkpolicy.yaml` and `deploy/networkpolicy-multi-tenant.yaml`, to apply when your CNI enforces NetworkPolicy. Re-applying a manifest does not delete policies an earlier version created. A Helm chart is available in `deploy/helm/sendora` ([`docs/helm.md`](https://github.com/sendora-app/sendora/blob/main/docs/helm.md)).
+
 See [Kubernetes-Deployment](Kubernetes-Deployment).
 
 ### From source
@@ -302,6 +309,51 @@ Build the new version as described in [Installation-From-Source](Installation-Fr
 - Test a download of an existing share.
 - Some security or session changes can require everyone to sign in again; accounts are not affected.
 - New installations get new defaults; an upgraded database keeps its existing values (for example the old 10 GiB storage quota, see [Accounts-and-Authentication](Accounts-and-Authentication#storage-quotas)).
+
+## Upgrading to 0.3.0
+
+Read the [0.3.0 changelog](https://github.com/sendora-app/sendora/blob/main/CHANGELOG.md) and the upgrade notes in [`docs/CHOOSING-A-FLAVOUR.md`](https://github.com/sendora-app/sendora/blob/main/docs/CHOOSING-A-FLAVOUR.md#upgrading-from-02-to-03). The image is `ghcr.io/sendora-app/sendora:0.3.0`.
+
+| Topic | What to know |
+| --- | --- |
+| Mode | Without `SENDORA_FLAVOUR`, 0.3 starts in the mode 0.2 used (single-tenant or multi-tenant). |
+| Database | **Breaking:** a database created by 0.2 is refused at start, with a message naming the command, until `sendora-db upgrade-encryption` has converted it offline. |
+| Share files | **Breaking:** files written by 0.2 are refused (HTTP 503) until they are re-encrypted under the new `files` key. `sendora-db verify-files` reports them as `legacy-key`. |
+| Audit log | The audit chain written by 0.2 is not converted: `audit-verify` reports it as broken from its first record. The records themselves stay. Start a new database if an unbroken chain matters to you. |
+| Backups | Backups made before the upgrade are 0.2 databases and need the same conversion after a restore. |
+| API clients | `POST /api/auth/mfa/webauthn/finish` requires the `challenge_id` returned by `.../begin` (the web app sends it). |
+| License | 0.3.0 is licensed under AGPL-3.0-or-later; releases up to 0.2.0 stay MIT. |
+| Cluster | The Cluster flavour (PostgreSQL, several replicas; preview) is not an upgrade target: it starts fresh, see [`docs/cluster/QUICKSTART.md`](https://github.com/sendora-app/sendora/blob/main/docs/cluster/QUICKSTART.md). |
+
+Steps, with Sendora stopped:
+
+1. **Back up first**: the whole data directory and the key file (see [Full backups](#full-backups)).
+2. Install the 0.3.0 image or binary, but do not start the server yet.
+3. **Convert the database.** The tool first writes a safety copy next to the database (`<database>.pre-column-encryption-<timestamp>`) and then encrypts the plaintext values in place.
+
+   ```sh
+   # single-tenant
+   sendora-db upgrade-encryption -source /data/sendora.db -data-dir /data -key-file /run/secrets/database.key
+
+   # multi-tenant: the platform database once, then every tenant (each directory in /data/tenants),
+   # all with the master key
+   sendora-db upgrade-encryption -platform -data-dir /data -key-file /run/secrets/database.key
+   sendora-db upgrade-encryption -source /data/tenants/<id>/sendora.db -data-dir /data/tenants/<id> \
+     -key-file /run/secrets/database.key -tenant <id>
+   ```
+
+   For a tenant that was imported from a single-tenant installation and still uses that installation's key, add `-legacy-root` (and `-source-key-file <old key>` if the old key differs from the master key).
+4. **Re-encrypt the share files** with the same flags (back up the data directory first, the files are rewritten):
+
+   ```sh
+   sendora-db files-reencrypt -source /data/sendora.db -data-dir /data -key-file /run/secrets/database.key
+   # multi-tenant: per tenant, with -tenant <id> as in step 3
+   ```
+
+   Alternatively start the server and let an administrator use **Admin → Keys → Convert legacy files** (`POST /api/admin/keys/reencrypt-files`, needs step-up). `GET /api/admin/keys` shows `legacy_files`, the number of files still waiting.
+5. Start the server, check sign-in and downloads of existing shares, then delete the safety copies.
+
+After the upgrade administrators can rotate keys under **Admin → Keys** (see [`docs/ENCRYPTION.md`](https://github.com/sendora-app/sendora/blob/main/docs/ENCRYPTION.md#rotating-keys)). Keep the key file: it still opens the database and protects every data key.
 
 ## Upgrading to 0.2.0
 
@@ -334,7 +386,9 @@ Going back to 0.1.x is only possible with the pre-upgrade backup, and not at all
 | Multi-tenant | The whole `DATA_DIR` (`platform.db` and every `tenants/<id>/`), taken while stopped or from a consistent snapshot, plus the **master key**, plus each object store in use. |
 | One tenant | Its backups are in `tenants/<id>/backups/`, encrypted with the tenant key. Restore offline: stop, replace `tenants/<id>/sendora.db` (check with `sendora-db verify -source <backup> -tenant <id>`), remove `-wal`/`-shm`, start. The in-app database import is disabled for tenants. |
 
-The database key (or master key) is never uploaded to an object store. Keep its protected copy off the host.
+The database key (or master key) is never uploaded to an object store. Keep its protected copy off the host; `sendora-db shamir-split` prints Shamir shares of a key file for offline custody (`shamir-combine` rebuilds it).
+
+A restored backup made by 0.2 must be converted as described in [Upgrading to 0.3.0](#upgrading-to-030), including `files-reencrypt` for files written by 0.2. Backups of the Cluster flavour are PostgreSQL backups; see [`docs/cluster/QUICKSTART.md`](https://github.com/sendora-app/sendora/blob/main/docs/cluster/QUICKSTART.md).
 
 ## Upgrading to 0.1.5
 
@@ -369,7 +423,15 @@ Read the [0.1.5 changelog](https://github.com/sendora-app/sendora/blob/main/CHAN
 | `storage-migrate -source <db> -data-dir <dir> [-key-file] [-dry-run] [-tenant <id>]` | Move share files to the configured storage location, verified (0.2.0; see [Storage backends](Storage-Backends#migration)) |
 | `tenant-import -data-dir <dir> -key-file <master> -slug <name> [-name] [-source-key-file] [-from <old dir>] [-custom-domain] [-abort]` | Convert or copy a single-tenant installation into a tenant (0.2.0; see [Multi-tenant](Multi-Tenant#tenant-import)) |
 | `platform-admin-reset -data-dir <dir> -key-file <master> -user <name> [-mfa] [-password]` | Reset a platform administrator's authenticator and/or password (0.2.0; see [Multi-tenant](Multi-Tenant#recovery)) |
+| `upgrade-encryption -source <db> [-data-dir <dir>] [-key-file]` | Convert a 0.2 database to column encryption in place, after a safety copy (0.3.0; see [Upgrading to 0.3.0](#upgrading-to-030)) |
+| `upgrade-encryption -platform -data-dir <dir> -key-file <master>` | The same for the platform database of a multi-tenant installation (0.3.0) |
+| `files-reencrypt -source <db> -data-dir <dir> [-key-file]` | Re-encrypt stored share files under the active `files` key, including files written by 0.2 (0.3.0) |
+| `rotate-key -source <db> -data-dir <dir> [-key-file] -purpose <p>` | Create the next version of a key (`data`, `files`, `index`, `secrets`, `audit-enc`) and run the re-encryption to completion, after a safety copy (0.3.0) |
+| `retire-key -source <db> -data-dir <dir> [-key-file] -purpose <p> -version <n>` | Retire a decrypt-only key version that nothing uses any more (0.3.0) |
+| `shamir-split -key-file <key> [-threshold 3] [-shares 5]` | Print Shamir shares of a 32-byte key file (0.3.0) |
+| `shamir-combine -destination <new file> -shares a,b,c` | Rebuild a key file from enough shares (0.3.0) |
+| `kek-generate`, `tenant-unlock`, `cluster-check` | Cluster flavour only: tenant keys and the PostgreSQL prerequisites check (0.3.0; see [`docs/ENCRYPTION.md`](https://github.com/sendora-app/sendora/blob/main/docs/ENCRYPTION.md#offline-commands) and [`docs/cluster/QUICKSTART.md`](https://github.com/sendora-app/sendora/blob/main/docs/cluster/QUICKSTART.md)) |
 
-`sendora-db` is the same program as `sendora` since 0.2.0 (`sendora db <command>` works too). In multi-tenant mode, `verify`, `verify-files`, `audit-verify` and `storage-migrate` take `-tenant <id>` (key derived from the master key) and, for an imported tenant, `-legacy-root`.
+`sendora-db` is the same program as `sendora` since 0.2.0 (`sendora db <command>` works too). In multi-tenant mode, `verify`, `verify-files`, `audit-verify`, `storage-migrate`, `upgrade-encryption`, `files-reencrypt`, `rotate-key` and `retire-key` take `-tenant <id>` (key derived from the master key) and, for an imported tenant, `-legacy-root` (plus `-source-key-file <old key>` when its old key differs from the master key).
 
 Destinations must not exist; the tool never replaces a database.

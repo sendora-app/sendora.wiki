@@ -2,7 +2,7 @@ How files get in (resumable chunked uploads, quotas, checksums, invitations) and
 
 See also: [Architecture](Architecture#where-state-lives) · [Request flow](Request-Flow) · [Data model](Data-Model-and-Migrations#tables)
 
-All code is in `internal/app/` unless stated otherwise.
+All code is in `internal/app/` unless stated otherwise. Database access goes through the repository layer (`s.St.Repos()`, SQL in `internal/adapters/sqlite` and `internal/adapters/postgres`); the functions named below are the handlers and helpers that call it.
 
 ## Upload protocol
 
@@ -15,7 +15,7 @@ POST   /api/uploads/{id}/complete       {name, description, password, expires_in
 DELETE /api/uploads/{id}                abort
 ```
 
-All routes need a signed-in user (or an invitation guest). A session belongs to the user who created it (`ownUpload` → 404 otherwise). The browser client is `web/src/uploader.js`.
+All routes need a signed-in user (or an invitation guest). A session belongs to the user who created it (`ownUpload` → 404 otherwise). The browser client is `web/src/uploader.js`. Like every mutating request, the POST, PATCH and DELETE routes accept an `Idempotency-Key` (the web app sends one): a retry of a completed request gets the stored response with `Sendora-Idempotency: replayed`.
 
 ### 1. Create (`uploads.go` → `createUpload`)
 
@@ -25,7 +25,7 @@ Checks before the transaction:
 * Total ≤ `max_share_size` MB (0 = unlimited) → 413.
 * Guests: `allow_reverse_shares` must be on; no `share_id`.
 
-In one transaction (write lock first via `UPDATE users SET quota_bytes=quota_bytes ...`):
+In one transaction (write lock first via `tx.Users().LockForUpload`; on SQLite a no-op `UPDATE` of the user row, on PostgreSQL an advisory lock plus `SELECT ... FOR UPDATE`):
 
 | Check | Limit / rule |
 |---|---|
@@ -42,7 +42,7 @@ Then `upload_sessions` (with `quota_owner_id`) and `upload_files` rows are inser
 * One chunk per session at a time (`chunkBusy`): a second chunk while one is in flight → **409** `{busy:true, received}` with `Retry-After: 1`; the web client waits and retries.
 * `Upload-Offset` header required (400). It must equal `received` in the DB, otherwise **409** `{error:"offset mismatch", received}` — the client then resumes from `received`.
 * The body is first received into `uploads/<id>/<idx>.chunk` **without** holding the stripe lock (since 0.1.5), so a slow chunk no longer blocks other users. At most `min(size-offset, 64 MiB)` per request; more → 413 "chunk exceeds declared size".
-* Then `lockStripe(&s.uploadLocks, id)` is taken only for the offset re-check, the copy into `<idx>.part` at the offset and the `upload_files.received` update. Bytes that arrived before a broken connection are still kept.
+* Then the stripe lock (`s.stripe(&s.uploadLocks, id)`; in the Cluster flavour also a cluster-wide lock of the same name) is taken only for the offset re-check, the copy into `<idx>.part` at the offset and the `upload_files.received` update. Bytes that arrived before a broken connection are still kept.
 * Body deadlines: see [Transfer deadlines](#transfer-deadlines-and-minimum-speed).
 
 Resume = `GET /api/uploads/{id}`, then continue each file at `received`.
@@ -53,10 +53,10 @@ Resume = `GET /api/uploads/{id}`, then continue each file at `received`.
 2. Validate body: email language, ≤ 20 recipients, text lengths (`validateText`); every file must have `received == size`.
 3. Expiry: `expires_in_days ≤ 0` → `default_expiry_time`; capped at `max_expiry_time` (0 = no cap).
 4. Owner checks: guests must have an invite reservation; their password and recipients are ignored. Users: `takeMail` for recipients, share password policy (`validateSharePassword`).
-5. `claimShareDir` (`share_ids.go`): generate a share ID, check the DB, `os.Mkdir` the folder — **before** the transaction (single connection).
-6. For each file: copy (not rename) `<idx>.part` to `shares/<long_id>/<idx>_<name>` (`stageUploadFile`, exact size), hash it (`hashDisk`), compare with the client checksum if one was declared.
+5. `claimShareDir` (`share_ids.go`): generate a share ID, check the DB, `os.Mkdir` the folder — **before** the transaction. The folder is also the claim of the ID when the files go to an object store (it then stays empty).
+6. For each file: encrypt `<idx>.part` under the active `files` key (`s.St.NewFileKey()`) into `shares/<long_id>/<idx>_<name>` (`stageUploadFile`, exact size; the part is copied, not renamed), or stream it encrypted to the object store under a random key (`putUploadRemote`, `storage.go`). The SHA-256 of the plaintext is computed in the same pass and compared with the client checksum if one was declared (409 "upload checksum mismatch").
 7. Transaction: re-check session/owner/invite, insert `shares` and `files`, mark the invite completed, delete the session. Commit.
-8. Only then remove `uploads/<id>/`. On any failure before commit the new share folder is removed and the parts stay, so the client can retry.
+8. Only then remove `uploads/<id>/`. On any failure before commit the new share folder (and any objects already written) is removed and the parts stay, so the client can retry.
 9. Queue recipient mails (if `emailBaseURL` is trustworthy), notify the inviter for guest uploads. Guests get `{ok:true}` only — never the link.
 
 `files.integrity` is `expected_checksum_verified` when the client sent a SHA-256 that matched, otherwise `server_baseline`.
@@ -83,19 +83,22 @@ Same staging and hashing, but files are stored as `<8 random hex>_<name>` in the
 | When | What | Code |
 |---|---|---|
 | Upload create | Optional client SHA-256 per file stored in `upload_files.sha256` | `createUpload` |
-| Complete | Server hashes the staged copy; mismatch with the declared hash → 409 | `hashDisk` |
-| Every download | Bytes copied into the snapshot are hashed while copying; must match `files.sha256`; legacy rows without a hash get one on first download | `integrity.go` → `copyVerifiedSource` |
+| Complete | Server hashes the plaintext while encrypting it; mismatch with the declared hash → 409 | `stageUploadFile`, `putUploadRemote` |
+| Every download | Bytes copied into the snapshot are hashed while copying; must match `files.sha256` (stored sealed); legacy rows without a hash get one on first download | `integrity.go` → `copyVerifiedSource` |
 | Response | `Repr-Digest: sha-256=:<base64>:` and `X-Checksum-SHA256` of the whole served file/ZIP | `setDownloadChecksum` |
 
 ## Share storage layout and path containment
 
 ```
-DATA_DIR/shares/<long_id>/<idx>_<name>          new share
-DATA_DIR/shares/<long_id>/<random8>_<name>      appended file
+DATA_DIR/shares/<long_id>/<idx>_<name>          new share (local storage)
+DATA_DIR/shares/<long_id>/<random8>_<name>      appended file (local storage)
+<prefix>files/<32 hex>                          file in an object store (files.object_key)
 DATA_DIR/uploads/<session id>/<idx>.part
 ```
 
-* **Share IDs** (`share_ids.go` → `generateShareID`): `word-word-word-NNNNNNN-word-NNNNNNN-word` from a built-in list of ≥ 256 words and two 7-digit numbers (≥ 86 bits). Old shares may have 16 hex characters. `store.ValidLongID` (`internal/store/sharepath.go`) accepts exactly these two formats.
+In the Cluster flavour the local storage location is a shared (RWX) volume mounted by every replica.
+
+* **Share IDs** (`share_ids.go` → `generateShareID`): `word-word-word-NNNNNNN-word-NNNNNNN-word` from a built-in list of ≥ 256 words and two 7-digit numbers (≥ 86 bits). Old shares may have 16 hex characters. `store.ValidLongID` (`internal/store/sharepath.go`) accepts exactly these two formats. The ID is sealed in `shares.long_id` and looked up through its blind index `long_id_bi`.
 * **Never trust `disk_path`.** `store.SharePath(dataDir, longID, diskPath)` uses only the base name of the stored path under `DATA_DIR/shares/<valid long id>/`. `shareFiles` (`shares.go`) applies it to every file; an unsafe record gets an empty path that cannot be opened. Imports rewrite `disk_path` the same way.
 * **Folder operations** only via `store.ShareDir`, which refuses invalid IDs (`removeShareIf`, `deleteUser`, `shareDirExists`).
 * **Upload folders**: `uploadDir(id)` maps any ID not matching `^[a-f0-9]{16,64}$` to a fixed non-existing `.invalid-session` folder.
@@ -179,9 +182,11 @@ Expired, unused child invites of open links and their guests are removed by `mai
 
 ## Encryption of stored files
 
-Since 0.1.2 `stageUploadFile` (`uploads.go`) encrypts a finished upload while it moves from the `.part` file to `DATA_DIR/shares/<share id>/`. It uses `internal/filecrypt`: 64 KiB chunks sealed with AES-256-GCM, a per-file key from HKDF-SHA256 (master key derived from the database key, random 32-byte salt in the file header), the chunk index as nonce. The SHA-256 of the plaintext is computed in the same pass, so there is no second read. The `files.enc` column marks encrypted files; files from before 0.1.2 stay plain.
+`stageUploadFile` (`uploads.go`) encrypts a finished upload while it moves from the `.part` file to `DATA_DIR/shares/<share id>/`; `putUploadRemote` (`storage.go`) does the same for an object store. Both use `internal/filecrypt`: 64 KiB chunks sealed with AES-256-GCM, a per-file key from HKDF-SHA256 (random 32-byte salt in the file header), the chunk index as nonce. The SHA-256 of the plaintext is computed in the same pass, so there is no second read. The `files.enc` column marks encrypted files; files uploaded before 0.1.2 stay plain.
 
-**File format v2 (0.1.5).** New files carry a random 16-byte file ID in the header (53 bytes instead of 37). The ID is stored in `files.enc_id` and is part of every chunk's additional data (`last-chunk flag || fileID`), so ciphertext copied or renamed over another file, even of equal size, is refused (id mismatch). v1 files (0.1.2–0.1.4, empty `enc_id`) stay readable. An empty file's single chunk is authenticated when opened. An encrypted store refuses uploads when the file key is missing instead of writing plaintext, and a partly written destination is removed on failure. Specification and test vectors: [`docs/FILE-FORMAT.md`](https://github.com/sendora-app/sendora/blob/main/docs/FILE-FORMAT.md). `sendora-db verify-files` checks every stored file offline ([Data model](Data-Model-and-Migrations#the-offline-tool-sendora-db)).
+**Keys (0.3).** The master key of the file format comes from the tenant's random `files` DEK (keyring purpose `files`), not from the database key. `files.enc_id` records the file ID and the key version (`<id hex>.<version>`, `store.EncRef`); `store.FileMaster` opens a file with that version. A file written by 0.2 (an `enc_id` without a version) is under the legacy key and is refused with `store.ErrLegacyFile` (HTTP 503) until the files re-encryption job (`POST /api/admin/keys/reencrypt-files` or `sendora-db files-reencrypt`) has converted it; `verify-files` reports it as `legacy-key`. A file under a retired key version is refused the same way. Rotating the `files` key rewrites every stored file to a new file or object in a background job.
+
+**File format v2 (0.1.5).** New files carry a random 16-byte file ID in the header (53 bytes instead of 37). The ID is stored in `files.enc_id` and is part of every chunk's additional data (`last-chunk flag || fileID`), so ciphertext copied or renamed over another file, even of equal size, is refused (id mismatch). v1 files (0.1.2–0.1.4, empty `enc_id`) are read by the format code; like every file written before 0.3 they must be converted by the files re-encryption first. An empty file's single chunk is authenticated when opened. An encrypted store refuses uploads when the file key is missing instead of writing plaintext, and a partly written destination is removed on failure. Specification and test vectors: [`docs/FILE-FORMAT.md`](https://github.com/sendora-app/sendora/blob/main/docs/FILE-FORMAT.md). `sendora-db verify-files` checks every stored file offline ([Data model](Data-Model-and-Migrations#the-offline-tool-sendora-db)).
 
 `openStoredFile` (`shares.go`) returns a seekable plaintext reader, so `http.ServeContent`, Range requests, previews and the verified-download snapshots work unchanged. Modified, reordered or truncated files fail authentication and the download is refused with an integrity error. The unencrypted store used by tests (no key) keeps writing plain files.
 

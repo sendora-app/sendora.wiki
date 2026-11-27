@@ -52,7 +52,10 @@ Details: [Accounts-and-Authentication](Accounts-and-Authentication).
 
 **Data at rest**
 
-- The database is encrypted with SQLCipher using an external key (`SENDORA_DB_KEY_FILE`). This covers database-held secrets and mail metadata and new database backups. New share files are encrypted per file (format v2 binds each file to its database row; see [Encryption](Encryption)).
+- In the single-tenant and multi-tenant flavours the database is encrypted with SQLCipher using an external key (`SENDORA_DB_KEY_FILE`); this also covers database backups. The Cluster flavour uses PostgreSQL, which has no transparent encryption: use encrypted volumes and backups there.
+- **Column encryption** (0.3, every flavour): user names, email addresses and password hashes, share names, descriptions, link IDs and password hashes, file names, paths and checksums, invitation recipients and messages, session user agents and addresses, sign-in provider secrets, storage credentials, audit actor, target and detail, and every setting value are encrypted per row with AES-256-GCM under per-tenant, versioned keys, bound to table, column and row. The keys are wrapped by a KEK; each database has an authenticated control log of its key events that is verified at every start (a log that does not verify stops the database from opening). Lookups use keyed blind indexes. Tenant administrators rotate the keys online (Admin → Keys).
+- Share files are encrypted per file under the tenant's own `files` key (format v2 binds each file to its database row), and the audit chain is MACed under the tenant's `audit-mac` key. See [Encryption](Encryption) and [ENCRYPTION.md](https://github.com/sendora-app/sendora/blob/main/docs/ENCRYPTION.md).
+- Stays in plaintext for whoever reads the decrypted database: IDs, timestamps, statuses, quotas and counters, exact file sizes, tenant slugs and domains, the audit log's role, action, category and outcome, and blind indexes (they reveal equality within one tenant).
 - Secret files (`JWT_SECRET_FILE`, SMTP password, provider client secrets) must not be group-writable or world-accessible, or Sendora refuses to start. On Linux core dumps are disabled and the process is non-dumpable.
 - Directories are created with mode 0700 and the database and managed files with 0600 where possible.
 
@@ -62,7 +65,8 @@ Details: [Upgrades-and-Backups](Upgrades-and-Backups#what-is-encrypted-and-what-
 
 - Served with a Content-Security-Policy (same origin only). HSTS is sent when requests arrive over HTTPS.
 - Request-origin checks on state-changing requests.
-- Public endpoints and pages do not reveal the version number. The running version is shown in the footer to signed-in users and to administrators under Statistics.
+- The plain version label is shown in the footer to signed-in users and to administrators under Statistics. Since 0.3 every page, public ones included, links to the source of the running version (AGPL-3.0, "Powered by Sendora"); that link names the release, so the version can be inferred on public pages.
+- Mutating requests accept an `Idempotency-Key`; a retry of a completed request gets the stored response instead of running twice.
 
 **Shares and files**
 
@@ -78,13 +82,13 @@ Details: [Sharing-and-Transfers](Sharing-and-Transfers).
 
 **Audit log**
 
-- Always on and tamper-evident (HMAC-SHA256 chain), readable by administrators and auditors, with off-host forwarding. See [Audit log](Audit-Log).
+- Always on and tamper-evident (HMAC-SHA256 chain under the tenant's `audit-mac` key; actor, target and detail encrypted under `audit-enc`), readable by administrators and auditors, with off-host forwarding. See [Audit log](Audit-Log).
 - Never records passwords, tokens, share names, link IDs or file names (shares appear as `share#N`); IP addresses only when `audit_log_ip` is on.
 - CSV export neutralises cells that a spreadsheet could read as a formula, also when they start with spaces, control characters or full-width operators.
 
 **Database import**
 
-- An imported database is treated as untrusted: its schema is not trusted, triggers and views are dropped, sessions and secrets are cleared, and file locations are rebased to this server's data directory. See [Upgrades-and-Backups](Upgrades-and-Backups#importing-a-database).
+- An imported database is treated as untrusted: its schema is not trusted, triggers and views are dropped, its key log must verify, sessions and secrets are cleared, and file locations are rebased to this server's data directory. Database import exists only in the single-tenant flavour. See [Upgrades-and-Backups](Upgrades-and-Backups#importing-a-database).
 
 ## Blocking repeated failed sign-ins
 
@@ -101,7 +105,7 @@ A fail2ban-style block per client address, on by default (`ip_ban_enabled`).
 
 - A blocked address gets HTTP 429 with `Retry-After` on the sign-in-style routes: sign-in, two-step verification, share unlock, registration and password reset, invitation accept, setup, and the start of external sign-in.
 - Public downloads, previews, token refresh and existing signed-in sessions keep working.
-- Blocks are stored in the database (table `ip_bans`), so a restart does not lift them. A database import clears them.
+- Blocks are stored in the database (table `ip_bans`), so a restart does not lift them. A database import clears them. In the Cluster flavour strikes and blocks are shared by every replica.
 - **Admin → Security** lists blocked addresses with an **Unblock** button, lets you switch the feature off, and keeps an allowlist (`ip_ban_allowlist`) of addresses or ranges that are never counted or blocked. Put your own network there; the screen shows your current address.
 - The audit log records that a block happened; the address only when `audit_log_ip` is on.
 - It complements, and does not replace, the per-account lockout.
@@ -111,7 +115,7 @@ A fail2ban-style block per client address, on by default (`ip_ban_enabled`).
 
 ## Rate limits and abuse controls
 
-- **Per-route-class rate limits**: sign-in, token refresh, share unlock, invitation accept, setup, two-step verification (30 per minute), and public downloads/previews each have their own budget, so flooding one does not block the others. Budgets are per client address (IPv6 grouped by /64).
+- **Per-route-class rate limits**: sign-in, token refresh, share unlock, invitation accept, setup, two-step verification (30 per minute), and public downloads/previews each have their own budget, so flooding one does not block the others. Budgets are per client address (IPv6 grouped by /64). In the Cluster flavour the console and sign-in budgets are shared by every replica.
 - **Client address**: by default the TCP peer address; forwarded headers are ignored. With `SENDORA_TRUSTED_PROXIES` set, only those proxies are believed and the right-most untrusted forwarded address is used. Behind a proxy without it, all visitors share one budget.
 - **Email**: a signed-in user may send at most **100** notification/invitation emails per hour; the whole instance at most **500** per hour. Download notifications are limited to one per share per minute. Outgoing mail goes through a bounded worker queue.
 - **Text fields** of shares and invitations are length-limited.
@@ -126,21 +130,23 @@ These measures, bounded work queues and the integrity checks are **not a complet
 - **Keep first-run setup private.** Protect administrator access and service secrets.
 - **Never expose** the data directory, backups or raw SQLite files through a web server.
 - **Share and invitation URLs are bearer capabilities**, including open upload links and the QR codes that encode them. Treat them as sensitive, add passwords when appropriate, and send passwords through a separate channel. Expiry cannot revoke a copy already downloaded.
-- **Not zero-knowledge.** SQLCipher encrypts the database and new database backups, and since 0.1.2 new share files are encrypted too ([Encryption](Encryption)). Not encrypted: files uploaded before 0.1.2, upload staging, temporary download snapshots, branding images, old plaintext backups and some volume metadata. The running server has the key and access to plaintext data. Use volume encryption for the whole data directory.
+- **Not zero-knowledge.** The database, its columns and share files are encrypted ([Encryption](Encryption)), but the running server holds the keys and has access to plaintext data. Not encrypted: files uploaded before 0.1.2, upload staging parts (`uploads/*.part`), temporary download snapshots, branding images, old plaintext backups and some volume metadata. Use volume encryption for the whole data directory.
+- **Upgrading from 0.2**: a 0.2 database is refused until `sendora-db upgrade-encryption` has converted it, and share files written by 0.2 are refused (HTTP 503) until the files re-encryption job has converted them (Admin → Keys or `sendora-db files-reencrypt`). An audit chain written by 0.2 does not verify under the new `audit-mac` key.
 - **Configure the canonical public HTTPS URL** (`APP_URL`) so cookie security, origin checks, OIDC callbacks, passkeys and email links agree.
 - **Signing secret**: changing `JWT_SECRET` or applying security/session upgrades can require users to sign in again. It should never require recreating accounts.
 - **Unlock tokens in URLs**: share unlock tokens appear as `?token=` in download and preview links. Configure the reverse proxy not to log query strings if that matters to you.
 - **No antivirus, no bandwidth quota**, and no guarantee of external mail or provider availability.
 - **Disk capacity**: per-user quotas cover stored and reserved bytes only. Upload staging, download snapshots and backups still compete for disk space; plan capacity separately.
 - **Public operation** needs privacy and retention policies, abuse handling, monitoring, capacity limits, protected backups, tested restores, dependency updates, and validation of your real SMTP and OAuth integrations.
-- **Object storage** (0.2.0): files are encrypted before upload and objects have random names, but the provider sees object sizes, times and access patterns, and keeps deleted objects as long as its versioning or soft delete retains them. Keep buckets private, TLS-only and least-privilege ([Storage backends](Storage-Backends#recommended-bucket-settings)).
+- **Object storage** (0.2.0): files are encrypted before upload and objects have random names, but the provider sees object sizes, times and access patterns, and keeps deleted objects as long as its versioning or soft delete retains them. Keep buckets private, TLS-only and least-privilege ([recommended bucket settings](https://github.com/sendora-app/sendora/blob/main/docs/STORAGE.md#9-recommended-bucket-settings)).
 - **Multi-tenant mode** (0.2.0): tenants are isolated from each other and from the platform console, **not from the host operator**, who holds the master key. With `platform_mfa_required=false` a stolen console password controls every tenant. See [Multi-tenant](Multi-Tenant#security-and-isolation).
-- **The database key** (`SENDORA_DB_KEY_FILE`) is the only secret that cannot be regenerated: losing it makes the database, its backups and the encrypted share files unreadable. Keep a separate, protected copy and never commit it.
+- **Cluster flavour** (0.3, preview): the master key exists only in the controller pods; web replicas receive derived keys from the controllers' key endpoint (TLS 1.3, authenticated with the pod's ServiceAccount token, rate limited and audited). Whoever controls a controller pod or can read the master key Secret can read every platform-managed tenant; a compromised web pod yields the derived keys of the tenants it served while it runs. A tenant may supply its own KEK: then the operator holds nothing that decrypts its data, the tenant is locked (HTTP 423) after every controller restart until the key is presented again, and **losing that key loses the data**, backups included. See [ENCRYPTION.md](https://github.com/sendora-app/sendora/blob/main/docs/ENCRYPTION.md#6-tenant-managed-kek-cluster-only).
+- **The database key** (`SENDORA_DB_KEY_FILE`) is the only secret that cannot be regenerated: every key of the database derives from it in the SQLite flavours, so losing it makes the database, its backups and the encrypted share files unreadable. Keep a separate, protected copy (`sendora-db shamir-split` makes Shamir shares) and never commit it. Whoever holds the key file can read everything; column encryption does not protect against that.
 - The name "Sendora" has not been checked for trademark or domain availability.
 
 ## Verifying release images
 
-From 0.1.5, release images (`ghcr.io/sendora-app/sendora`) are built natively for amd64 and arm64 by the release workflow only after the full test suite passed, **signed keylessly with [cosign](https://docs.sigstore.dev/)** and published with GitHub **build-provenance and SBOM (SPDX) attestations**. Images up to and including 0.1.4 have no signature or attestations.
+From 0.1.5, release images (`ghcr.io/sendora-app/sendora`) are built natively for amd64 and arm64 by the release workflow only after the full test suite passed for the tag, **signed keylessly with [cosign](https://docs.sigstore.dev/)** and published with GitHub **build-provenance and SBOM (SPDX) attestations**. Nothing is built or published until a maintainer approves the run in the protected `release` environment, and a published version is never rebuilt or overwritten. Images up to and including 0.1.4 have no signature or attestations.
 
 Verify by digest; get the digest of a version from the package page or with `docker buildx imagetools inspect ghcr.io/sendora-app/sendora:<version>`.
 
@@ -160,16 +166,16 @@ gh attestation verify oci://ghcr.io/sendora-app/sendora:<version> -R sendora-app
   --predicate-type https://spdx.dev/Document/v2.3
 ```
 
-A successful check proves the image was built from this repository's release workflow for a version tag; it says nothing about whether the code is free of vulnerabilities. In Kubernetes, pin the verified digest (`image: ghcr.io/sendora-app/sendora:0.2.0@sha256:<digest>`).
+A successful check proves the image was built from this repository's release workflow for a version tag; it says nothing about whether the code is free of vulnerabilities. In Kubernetes, pin the verified digest (`image: ghcr.io/sendora-app/sendora:0.3.0@sha256:<digest>`).
 
-The image is based on Debian 13 "trixie" with base images pinned by digest, has no setuid/setgid programs and no sqlcipher shell, and uses `sendora healthcheck` instead of wget. CI runs govulncheck, npm audit, CodeQL, an image smoke test and a weekly Trivy scan; Dependabot keeps dependencies, base images and actions (pinned to commit SHAs) current. See [VULNERABILITY-AND-DEPENDENCY-MANAGEMENT.md](https://github.com/sendora-app/sendora/blob/main/docs/compliance/VULNERABILITY-AND-DEPENDENCY-MANAGEMENT.md).
+The image is based on Debian 13 "trixie" with base images pinned by digest, has no setuid/setgid programs and no sqlcipher shell, and uses `sendora healthcheck` instead of wget. CI runs govulncheck, npm audit, CodeQL, the storage backends against emulators, an image smoke test and a weekly Trivy scan; Dependabot keeps dependencies, base images and actions (pinned to commit SHAs) current. See [VULNERABILITY-AND-DEPENDENCY-MANAGEMENT.md](https://github.com/sendora-app/sendora/blob/main/docs/compliance/VULNERABILITY-AND-DEPENDENCY-MANAGEMENT.md).
 
 ## Known trade-offs
 
 These are documented, deliberate decisions, not undisclosed bugs:
 
 - **Account lockout**: anyone who knows a username can lock that account's password sign-in for 15 minutes. Administrators can unlock it.
-- **Invite tokens** are stored in the database in plain text (the database itself is encrypted).
+- **Invite tokens** are stored in the database without column encryption (protected by SQLCipher in the SQLite flavours; readable by a PostgreSQL administrator in the Cluster flavour).
 - **Outgoing OpenID Connect requests** (discovery, keys, token exchange) go to addresses an administrator configures. Since 0.1.5 they refuse loopback, link-local and cloud-metadata targets after DNS resolution; private (RFC 1918) networks stay reachable on purpose, for identity providers on the local network. Treat provider configuration as privileged. In multi-tenant mode (0.2.0) targets a tenant administrator configures (SMTP, OIDC, audit forwarding, storage endpoints) are refused on private, loopback, link-local, CGNAT and metadata addresses as well, at save time and on every connection, unless the platform allows private targets for that tenant.
 - **Passkeys** are verified against a software authenticator and test vectors, not against every real device. Keep a recovery code.
 - **Unlock token in query strings**, for the browser reasons described above.
@@ -184,7 +190,8 @@ More background: the [threat model](https://github.com/sendora-app/sendora/blob/
 
 **Architecture**
 
-- The database is SQLite with **exactly one application process per data directory** (also in multi-tenant mode, where one process serves all tenants). High availability and multiple replicas are not supported. Share files can be kept in an object store since 0.2.0, but the volume is still needed for the database and temporary transfer data.
+- The single-tenant and multi-tenant flavours use SQLite with **exactly one application process per data directory** (in multi-tenant mode one process serves all tenants); they have no high availability. Share files can be kept in an object store since 0.2.0, but the volume is still needed for the database and temporary transfer data.
+- The Cluster flavour (several web and controller replicas on Kubernetes with PostgreSQL on CloudNativePG) is a **preview** in 0.3.0. There is no external KMS or HSM: the KEK is a key file or the tenant's own key.
 - Uploads use Sendora's own resumable PATCH API, not the tus protocol. There is no persistent browser upload manager guaranteed to survive page reloads.
 
 **Accounts**
@@ -205,9 +212,11 @@ More background: the [threat model](https://github.com/sendora-app/sendora/blob/
 
 **Operations**
 
-- Someone who holds the database key and can write the database can rebuild a consistent audit chain; forward the audit log off the host to detect that. Whole-database rollback is not detected.
+- Someone who holds the database key and can write the database can rebuild a consistent audit chain and control log; forward the audit log off the host to detect that. There are no independent journal or WORM anchors. Whole-database rollback is not detected.
+- Backups taken under an earlier key version stay decryptable with the old wrapped keys; retiring a version does not reach into backups.
 - Database-only backups do not replace full storage backups (with an object store, protect the bucket with versioning or soft delete).
 - Most offline `sendora-db` actions are not audited; `storage-migrate`, `tenant-import` and `platform-admin-reset` are.
+- Upload staging parts (and temporary download snapshots) are plaintext on the volume during transfers, also with an object store.
 - Multi-tenant mode: quotas limit storage and users, not request rates; a busy tenant can slow others. The platform does not issue TLS certificates for custom domains. Importing a database restores the database only; share files must be copied separately.
 - There is no PWA and no stock-photo background integration.
 - Real SMTP delivery, OAuth provider configuration, browser behaviour, reverse-proxy settings and disaster recovery must be validated for each deployment. Automated tests do not establish production readiness.

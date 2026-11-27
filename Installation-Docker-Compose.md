@@ -8,6 +8,8 @@ Ready-made Compose files in [`deploy/compose/`](https://github.com/sendora-app/s
 | `.env.example` | Image version, port, domain, data and key location |
 | `sendora.env.example` | Optional application settings (`SENDORA_<SETTING>`), read-only in the admin screen |
 
+The files run the single-tenant flavour, the default. Multi-tenant mode (`SENDORA_FLAVOUR=multi`) also needs wildcard DNS and TLS for `*.<base domain>`, which the Caddy override does not set up; see [Multi-tenant](Multi-Tenant). The Cluster flavour runs on Kubernetes only ([Choosing a flavour](https://github.com/sendora-app/sendora/blob/main/docs/CHOOSING-A-FLAVOUR.md)).
+
 Both Compose files run with a read-only root filesystem, all capabilities dropped, `no-new-privileges` and resource limits (Sendora 1 GB memory, 2 CPUs; Caddy 512 MB, 1 CPU, only `NET_BIND_SERVICE`). Caddy is pinned by digest.
 
 ## Steps
@@ -15,7 +17,7 @@ Both Compose files run with a read-only root filesystem, all capabilities droppe
 ```sh
 git clone https://github.com/sendora-app/sendora.git
 cd sendora/deploy/compose
-cp .env.example .env                   # set SENDORA_VERSION, APP_URL
+cp .env.example .env                   # set SENDORA_VERSION=0.3.0, APP_URL
 cp sendora.env.example sendora.env     # optional settings
 (umask 077; set -C; openssl rand 32 > database.key)   # back it up!
 mkdir -p data
@@ -47,6 +49,8 @@ The override sets `APP_URL=https://<domain>` and `SENDORA_TRUSTED_PROXIES` to Ca
 
 ## Updating
 
-Change `SENDORA_VERSION` in `.env`, then `docker compose pull && docker compose up -d`. Upgrading to 0.1.5 signs everyone out once. See [Upgrades and backups](Upgrades-and-Backups).
+Change `SENDORA_VERSION` in `.env`, then `docker compose pull && docker compose up -d`. See [Upgrades and backups](Upgrades-and-Backups).
+
+**From 0.2 to 0.3** the database and the stored files need an offline conversion (`sendora-db upgrade-encryption`, then `sendora-db files-reencrypt`) before Sendora starts with them again; the commands for Compose are in [Upgrading from 0.2 to 0.3](Docker-Deployment#upgrading-from-02-to-03). Back up `data` and the key first.
 
 Full instructions: [deploy/compose/README.md](https://github.com/sendora-app/sendora/blob/main/deploy/compose/README.md).

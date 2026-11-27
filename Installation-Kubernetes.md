@@ -1,11 +1,14 @@
-Two manifests: a bare minimum to try Sendora, and a hardened production example.
+Plain manifests for a first try and for production, and a Helm chart for all three flavours.
 
-| Manifest | Use |
+| File | Use |
 |---|---|
 | [`deploy/kubernetes-minimal.yaml`](https://github.com/sendora-app/sendora/blob/main/deploy/kubernetes-minimal.yaml) | First try: volume, one pod, service, port-forward |
-| [`deploy/kubernetes.yaml`](https://github.com/sendora-app/sendora/blob/main/deploy/kubernetes.yaml) | Production starting point: namespace with Pod Security "restricted", own ServiceAccount without token, ConfigMap, Secrets, read-only non-root pod, probes, default-deny NetworkPolicies, optional Ingress |
+| [`deploy/kubernetes.yaml`](https://github.com/sendora-app/sendora/blob/main/deploy/kubernetes.yaml) | Production starting point: namespace with Pod Security "restricted", own ServiceAccount without token, ConfigMap, Secrets, read-only non-root pod, probes |
+| [`deploy/networkpolicy.yaml`](https://github.com/sendora-app/sendora/blob/main/deploy/networkpolicy.yaml) | Recommended default-deny NetworkPolicies for `kubernetes.yaml`, plus a commented Ingress example. **Not applied by the manifest**: apply it yourself when your CNI enforces NetworkPolicy |
+| [`deploy/kubernetes-multi-tenant.yaml`](https://github.com/sendora-app/sendora/blob/main/deploy/kubernetes-multi-tenant.yaml), [`deploy/networkpolicy-multi-tenant.yaml`](https://github.com/sendora-app/sendora/blob/main/deploy/networkpolicy-multi-tenant.yaml) | Multi-tenant ([below](#multi-tenant)) and its recommended NetworkPolicies |
+| [`deploy/helm/sendora`](https://github.com/sendora-app/sendora/tree/main/deploy/helm/sendora) | Helm chart for single, multi and Cluster ([below](#helm-chart)) |
 
-Sendora is a **single-instance** application (SQLite): never run more than one replica.
+With the single-tenant and multi-tenant flavours (SQLite) Sendora is a **single-instance** application: never run more than one replica. Several replicas need the Cluster flavour ([below](#cluster-flavour-preview)).
 
 ## Minimal (try it)
 
@@ -25,9 +28,12 @@ metadata:
 spec:
   capacity:
     storage: 2Gi
-  accessModes: ["ReadWriteOnce"]
+  accessModes:
+    - "ReadWriteOnce"
   persistentVolumeReclaimPolicy: Retain
-  claimRef: { namespace: sendora, name: sendora-data }
+  claimRef:
+    namespace: sendora
+    name: sendora-data
   hostPath:
     path: /mnt/data/sendora
     type: DirectoryOrCreate
@@ -51,7 +57,7 @@ Open http://localhost:8080, enter the setup code, create the administrator, then
 kubectl -n sendora set env deploy/sendora SENDORA_DB_INITIALIZE=false
 ```
 
-The minimal manifest runs a one-time init container as root to give the volume to UID 10001, so it meets the Pod Security Standard "baseline", not "restricted". Since 0.1.5 it has resource limits, a read-only root filesystem with a `/tmp` emptyDir, and no service account token.
+The minimal manifest runs a one-time init container as root to give the volume to UID 10001, so it meets the Pod Security Standard "baseline", not "restricted". It has resource limits, a read-only root filesystem with a `/tmp` emptyDir, and no service account token.
 
 ### Windows (PowerShell)
 
@@ -77,11 +83,13 @@ Follow the [Kubernetes deployment](Kubernetes-Deployment). In short:
 3. Set `APP_URL` to the public HTTPS address and `SENDORA_TRUSTED_PROXIES` to your Ingress controller's range.
 4. Make sure the volume is owned by UID 10001 (or uncomment the `volume-owner` init container on kind, minikube or k3s local-path).
 5. Allow `SENDORA_DB_INITIALIZE="true"` only for the very first start; read the setup code from the pod log.
-6. Enable the Ingress with TLS and tune body size and timeouts for large uploads and long downloads.
-7. Replace the ingress-controller namespace placeholder in the `sendora` NetworkPolicy (`kubernetes.io/metadata.name: ingress-controller-namespace`) with the namespace of your ingress controller or gateway; otherwise the default-deny policy blocks all traffic to Sendora. NetworkPolicies need a CNI that enforces them (Calico, Cilium, ...).
+6. Add an Ingress with TLS (an example is commented at the end of `deploy/networkpolicy.yaml`) and tune body size and timeouts for large uploads and long downloads.
+7. Recommended: apply [`deploy/networkpolicy.yaml`](https://github.com/sendora-app/sendora/blob/main/deploy/networkpolicy.yaml) after replacing its ingress-controller namespace placeholder (`kubernetes.io/metadata.name: ingress-controller-namespace`) with the namespace of your ingress controller or gateway; otherwise the default-deny policy blocks all traffic to Sendora. The manifest does not apply NetworkPolicies, because they only work on a CNI that enforces them (Calico, Cilium, Antrea, ...); others accept and silently ignore them. Re-applying a newer manifest does not delete policies an older version created.
 8. Optionally use `/api/health/ready` as the readiness probe and pin the image by a verified digest ([Hardening guide](Hardening-Guide#44-verify-the-image-signature-provenance-and-sbom)).
 
-Object storage (0.2.0, optional): put `SENDORA_STORAGE_BACKEND` and the `SENDORA_STORAGE_S3_*`, `_AZURE_*` or `_GCS_*` settings in the ConfigMap and the secret key in the Secret (`_FILE`), and allow egress to the provider. See [Storage backends](Storage-Backends).
+Upgrading a 0.2 installation to 0.3 needs an offline conversion of the database and the stored files (`sendora-db upgrade-encryption`, `sendora-db files-reencrypt`) while Sendora is stopped; see [Upgrading from 0.2 to 0.3](Docker-Deployment#upgrading-from-02-to-03) and [Kubernetes deployment](Kubernetes-Deployment#offline-maintenance-with-sendora-db).
+
+Object storage (optional): put `SENDORA_STORAGE_BACKEND` and the `SENDORA_STORAGE_S3_*`, `_AZURE_*` or `_GCS_*` settings in the ConfigMap and the secret key in the Secret (`_FILE`), and allow egress to the provider. See [Storage backends](Storage-Backends).
 
 Sign-in with Microsoft Entra ID from the ConfigMap:
 
@@ -93,16 +101,34 @@ SENDORA_PROVIDER_ENTRA_CLIENT_ID: 00000000-0000-0000-0000-000000000000
 # redirect URI to register: https://<host>/api/auth/oidc/config-entra/callback
 ```
 
-## Multi-tenant (0.2.0)
+## Multi-tenant
 
 One pod can serve many organisations on `<slug>.<base domain>` with a platform console on `admin.<base domain>`. Start from [`deploy/kubernetes-multi-tenant.yaml`](https://github.com/sendora-app/sendora/blob/main/deploy/kubernetes-multi-tenant.yaml):
 
 | Step | Action |
 |---|---|
 | 1 | Point a wildcard DNS record `*.sendora.example.com` to the ingress controller and have cert-manager issue a wildcard certificate (DNS-01). |
-| 2 | Replace `sendora.example.com` in the manifest; set `SENDORA_TRUSTED_PROXIES` to the ingress controller's range; replace the ingress-controller namespace placeholder in the `sendora` NetworkPolicy. |
+| 2 | Replace `sendora.example.com` in the manifest; set `SENDORA_TRUSTED_PROXIES` to the ingress controller's range. The manifest enables multi-tenant mode with `SENDORA_MULTI_TENANT: "true"` (an alias of `SENDORA_FLAVOUR=multi`). |
 | 3 | Create the `sendora-db-key` Secret (the master key) and, for the platform SMTP server, `sendora-platform-smtp`. |
 | 4 | Apply with `SENDORA_DB_INITIALIZE: "true"` for the first start only; read `platform console setup code` from the pod log. |
 | 5 | Open `https://admin.sendora.example.com`, create the first platform administrator and enrol an authenticator, then create tenants. |
+| 6 | Recommended, when your CNI enforces NetworkPolicy: replace the ingress-controller namespace placeholder in `deploy/networkpolicy-multi-tenant.yaml` and apply it. |
 
 Details: [Kubernetes deployment](Kubernetes-Deployment#multi-tenant-deployment) and [Multi-tenant](Multi-Tenant).
+
+## Helm chart
+
+[`deploy/helm/sendora`](https://github.com/sendora-app/sendora/tree/main/deploy/helm/sendora) installs the application in one of the three flavours (`flavour: single | multi | cluster`). It never deploys PostgreSQL, certificates, DNS, an ingress controller or storage classes; you provide those. Pods meet the "restricted" Pod Security Standard; Ingress, NetworkPolicy and PodDisruptionBudgets are optional values. Requires Kubernetes 1.27 or newer and Helm 3.14 or newer.
+
+```sh
+kubectl create namespace sendora
+kubectl -n sendora create secret generic sendora-master-key --from-file=database.key=./database.key
+# my-values.yaml sets flavour and masterKey.existingSecret: sendora-master-key
+helm install sendora deploy/helm/sendora -n sendora -f my-values.yaml
+```
+
+Start from one of the `values-*-example.yaml` files in the chart. Values, the master key as a directory of versions, upgrades and backups: [docs/helm.md](https://github.com/sendora-app/sendora/blob/main/docs/helm.md).
+
+## Cluster flavour (preview)
+
+The Cluster flavour runs several `web` and `controller` replicas against **PostgreSQL 18 on CloudNativePG that you supply**. It starts empty: there is no migration from a single-tenant or multi-tenant (SQLite) installation. Install it with the Helm chart (`flavour: cluster`) after checking the prerequisites in the [Cluster quickstart](https://github.com/sendora-app/sendora/blob/main/docs/cluster/QUICKSTART.md); see also [Choosing a flavour](https://github.com/sendora-app/sendora/blob/main/docs/CHOOSING-A-FLAVOUR.md).

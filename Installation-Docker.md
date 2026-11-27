@@ -1,6 +1,8 @@
 The quickest way to try Sendora: one container with the published image, reachable on this machine only.
 
-**Image:** `ghcr.io/sendora-app/sendora` (amd64 and arm64). Pin a version such as `0.2.0`; see the [releases](https://github.com/sendora-app/sendora/releases). Since 0.1.5 release images are signed with cosign and carry build-provenance and SBOM attestations; see [Hardening guide](Hardening-Guide) for the verify commands.
+**Image:** `ghcr.io/sendora-app/sendora` (amd64 and arm64). Pin a version such as `0.3.0`; see the [releases](https://github.com/sendora-app/sendora/releases). Release images are signed with cosign and carry build-provenance and SBOM attestations; see [Hardening guide](Hardening-Guide) for the verify commands.
+
+This runs the **single-tenant** flavour, the default. The same image also runs multi-tenant ([Multi-tenant](Multi-Tenant)) and, on Kubernetes, the Cluster flavour; see [Choosing a flavour](https://github.com/sendora-app/sendora/blob/main/docs/CHOOSING-A-FLAVOUR.md). Upgrading an existing 0.2 installation needs an offline conversion first: [Upgrading from 0.2 to 0.3](Docker-Deployment#upgrading-from-02-to-03).
 
 ## 1. Folder and database key
 
@@ -10,7 +12,7 @@ mkdir data
 (umask 077; set -C; openssl rand 32 > database.key)
 ```
 
-The key is exactly 32 random bytes and encrypts the database and the stored share files. **Copy it to a safe place now** (password manager, offline storage). Without it the data is unreadable, and it cannot be regenerated.
+The key is exactly 32 random bytes and protects the database, its per-column encryption keys and the stored share files. **Copy it to a safe place now** (password manager, offline storage). Without it the data is unreadable, and it cannot be regenerated.
 
 On **Linux** the container runs as UID/GID 10001:
 
@@ -74,7 +76,7 @@ docker run -d --name sendora -p 127.0.0.1:8080:8080 \
   -e SENDORA_DB_KEY_FILE=/run/secrets/database.key \
   -e SENDORA_DB_INITIALIZE=true \
   -e APP_URL=http://localhost:8080 \
-  ghcr.io/sendora-app/sendora:0.2.0
+  ghcr.io/sendora-app/sendora:0.3.0
 docker logs sendora | grep "setup code"
 ```
 
@@ -91,7 +93,7 @@ docker run -d --name sendora -p 127.0.0.1:8080:8080 `
   -e SENDORA_DB_KEY_FILE=/run/secrets/database.key `
   -e SENDORA_DB_INITIALIZE=true `
   -e APP_URL=http://localhost:8080 `
-  ghcr.io/sendora-app/sendora:0.2.0
+  ghcr.io/sendora-app/sendora:0.3.0
 docker logs sendora | Select-String "setup code"
 ```
 
@@ -104,7 +106,7 @@ docker rm -f sendora
 docker run -d --name sendora --restart unless-stopped -p 127.0.0.1:8080:8080 \
   -v "$PWD/data:/data" -v "$PWD/database.key:/run/secrets/database.key:ro" \
   -e SENDORA_DB_KEY_FILE=/run/secrets/database.key -e APP_URL=http://localhost:8080 \
-  ghcr.io/sendora-app/sendora:0.2.0
+  ghcr.io/sendora-app/sendora:0.3.0
 ```
 
 Windows (PowerShell):
@@ -116,7 +118,7 @@ docker run -d --name sendora --restart unless-stopped -p 127.0.0.1:8080:8080 `
   -v sendora-key:/run/secrets:ro `
   -e SENDORA_DB_KEY_FILE=/run/secrets/database.key `
   -e APP_URL=http://localhost:8080 `
-  ghcr.io/sendora-app/sendora:0.2.0
+  ghcr.io/sendora-app/sendora:0.3.0
 ```
 
 Add settings as `-e SENDORA_<SETTING>=value` ([Configuration](Configuration)). For anything beyond a local test, use [Docker Compose](Installation-Docker-Compose) with HTTPS.

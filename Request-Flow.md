@@ -1,4 +1,4 @@
-What happens to an HTTP request from the socket to the handler: middleware order, security checks, rate limits, authentication and the JSON helpers.
+What happens to an HTTP request from the socket to the handler: middleware order, security checks, rate limits, idempotency keys, authentication and the JSON helpers.
 
 See also: [Architecture](Architecture) · [Authentication internals](Authentication-Internals) · [How to extend](How-To-Extend#add-an-api-route)
 
@@ -6,14 +6,16 @@ See also: [Architecture](Architecture) · [Authentication internals](Authenticat
 
 ```
 net/http.Server            ReadHeaderTimeout 10s, IdleTimeout 120s          main.go
+  [multi/cluster] TenantHost  host → tenant server or platform console       internal/app/mt_host.go
   chi Router                                                                 internal/app/server.go → Router
     1. middleware.Recoverer   panic → 500
     2. s.security             headers, origin checks, deadlines, bans, slots, rate limits   security.go
     3. s.maintenanceMode      503 for /api/* while a DB import is applied   db_import.go
     4. s.auditMiddleware      audit context; api_mutation / access_denied records   audit.go
     route match:
-      public routes           /api/health, /api/health/ready, /api/metrics, /api/bootstrap, /api/auth/*, /api/shares/{id}..., ...
-      r.Group + s.auth        signed-in routes
+      public routes           /api/health, /api/health/ready, /api/metrics, /api/bootstrap, /api/capabilities, /api/auth/*, /api/shares/{id}..., ...
+        r.With(s.idempotent)  POST /api/setup, POST /api/reverse-shares/accept
+      r.Group + s.auth + s.idempotent        signed-in routes
         r.Group + s.auditor + s.adminNetwork   audit log and access review (auditors and admins)
         r.Group + s.admin + s.adminNetwork     administrator routes
           r.With(s.stepUp, s.critical(...))    critical actions: step-up, then an "attempted" audit record
@@ -21,6 +23,8 @@ net/http.Server            ReadHeaderTimeout 10s, IdleTimeout 120s          main
 ```
 
 All four global middlewares run for **every** request, including static SPA files. `net/http.Server` also limits request headers to 64 KiB (`MaxHeaderBytes`).
+
+In the multi-tenant and Cluster flavours `TenantHost.ServeHTTP` runs first: `GET /api/health` is answered for any host; the console host goes to the platform console; an unknown host, a tenant being imported or deleted gets a plain 404; a suspended tenant gets 503; a secondary host of a tenant is redirected (GET/HEAD, 308) or refused (421); a locked tenant (tenant-managed key not presented, Cluster) only offers `POST /api/unlock` and otherwise answers 423 (`kek_unlock.go`). Then the tenant's own router above handles the request.
 
 ## `auditMiddleware` and `critical`
 
@@ -44,8 +48,8 @@ All four global middlewares run for **every** request, including static SPA file
 | 4 | Route class | `routeClass(r)` picks a rate-limit bucket (table below). |
 | 5 | Body read deadline | If there is a body: `SetReadDeadline(now + 30s)` (`requestBodyTimeout`). For `PATCH /api/uploads/...` and `POST /api/backups/import` (up to 4 GiB) the deadline is the transfer idle timeout (60 s) and the body is wrapped in `idleRequestBody`, which renews the deadline on every read and enforces the minimum speed (see [Files, uploads and downloads](Files-Uploads-and-Downloads#transfer-deadlines-and-minimum-speed)). |
 | 6 | IP block | Sensitive classes except `refresh` and `i18n`: a blocked address (`ipBlocked`) → **429** with `Retry-After`. |
-| 7 | Failure recorder | For `login`, `unlock`, `auth` and `mfa` under `/api/auth/mfa/`, a `statusRecorder` wraps the writer; a **401/403** answer counts one failure for the address (`noteIPFailure`). |
-| 8 | Auth slot | Sensitive classes take one of 16 `authSlots` (non-blocking); none free → **429** "too many concurrent authentication requests". |
+| 7 | Failure recorder | For the sign-in steps (`login`, `unlock`, `auth` and `mfa` under `/api/auth/mfa/`) and for `setup`, `profile` and `mfa` under `/api/users/me/mfa/`, a `statusRecorder` wraps the writer. A sign-in step counts one failure for the address (`noteIPFailure`) on a **401/403** answer; the other routes only when the handler flagged a rejected credential check (`markAuthFailure`, `hardening.go`). |
+| 8 | Auth slot | Sensitive classes take one of 16 `authSlots` (non-blocking; class `oidc` uses its own pool of 8 `oidcSlots`, so a slow issuer cannot block password logins); none free → **429** "too many concurrent authentication requests". |
 | 9 | Rate limit | Sensitive classes: `allowRequest(class+":"+ipBanKey(ip), limit, 1 min)` → **429** with `Retry-After: 60`. |
 | 10 | Download limit | Class `download`: separate bucket, 120/min per address → **429**. |
 
@@ -73,18 +77,19 @@ API responses are JSON with `nosniff`; downloads are `application/octet-stream` 
 
 | Class | Matches | Limit | IP block checked | Failures counted |
 |---|---|---|---|---|
-| `setup` | `/api/setup` | 60 | yes | no |
+| `setup` | `/api/setup` | 60 | yes | only when flagged |
 | `accept` | `POST /api/reverse-shares/accept` | 60 | yes | no |
 | `unlock` | path ends with `/unlock` | 60 | yes | yes |
 | `oidc` | `/api/auth/oidc/*` | 60 | yes | no |
-| `mfa` | `POST /api/auth/mfa/*` and `POST /api/users/me/mfa/*` | 30 | yes | only `/api/auth/mfa/*` |
+| `mfa` | `POST /api/auth/mfa/*` and `POST /api/users/me/mfa/*` | 30 | yes | `/api/auth/mfa/*`; `/api/users/me/mfa/*` only when flagged |
+| `profile` | `PUT /api/users/me` | 60 | yes | only when flagged |
 | `refresh` | `POST /api/auth/refresh`, `POST /api/auth/logout` | 240 | no | no |
 | `login` | `POST /api/auth/login` | 60 | yes | yes |
 | `auth` | other `POST /api/auth/*` | 60 | yes | yes |
 | `download` | GET/POST `/api/shares/{id}/download[...]`, `/preview/...` | 120 | no | no |
 | `i18n` | `GET /api/i18n/*` | 120 | no | no |
 
-Buckets live in `Server.securityBuckets` (max 4096 keys; `evictBuckets` drops expired, then the soonest-expiring quarter). IPv6 addresses are grouped by /64 (`ipBanKey` in `ipban.go`).
+Buckets live in `Server.securityBuckets` (max 4096 keys; `evictBuckets` drops expired, then the soonest-expiring quarter). IPv6 addresses are grouped by /64 (`ipBanKey` in `ipban.go`). In the Cluster flavour `allowN` first charges shared counters in PostgreSQL (`sharedAllowN`, `cluster.go`) so the limit holds across web replicas; the `download`, `i18n`, `refresh` and `profile` budgets stay per replica, and a database failure falls back to the in-memory bucket.
 
 ### Client address
 
@@ -92,7 +97,16 @@ Buckets live in `Server.securityBuckets` (max 4096 keys; `evictBuckets` drops ex
 
 ### IP blocking
 
-`ipban.go` → `noteIPFailure`: 10 failures within 10 minutes (`ipBanThreshold`, `ipBanWindow`) block the address for 30 minutes, doubling per strike up to 24 h; strikes are forgotten after 24 h. Bans are persisted in `ip_bans` and loaded at start (`loadIPBans`). Off when `ip_ban_enabled=false` or `SENDORA_DISABLE_IP_BANS=true`; `ip_ban_allowlist` exempts addresses.
+`ipban.go` → `noteIPFailure`: 10 failures within 10 minutes (`ipBanThreshold`, `ipBanWindow`) block the address for 30 minutes, doubling per strike up to 24 h; strikes are forgotten after 24 h. Bans are persisted in `ip_bans` and loaded at start (`loadIPBans`); in the Cluster flavour the failure counters are shared between replicas. Off when `ip_ban_enabled=false` or `SENDORA_DISABLE_IP_BANS=true`; `ip_ban_allowlist` exempts addresses.
+
+## `idempotent` middleware
+
+[`internal/app/idempotency.go`](https://github.com/sendora-app/sendora/blob/main/internal/app/idempotency.go) → `idempotent`, on the signed-in group and on `POST /api/setup` and `POST /api/reverse-shares/accept`. Only mutating requests that carry an `Idempotency-Key` header (1–128 visible ASCII characters) are affected; the web app sends one with every mutating request.
+
+* The key is claimed in a transaction of its own before the handler runs; only a clean commit lets the handler run.
+* A successful response is stored encrypted (above 64 KiB only as a marker) and replayed for a retry with the same key and the same method, path and canonical body (`Sendora-Idempotency: replayed`); the same key for a different request → **422**; a retry while the first attempt runs → **409** with `Retry-After`.
+* A failed request (status ≥ 400) releases the key, so a retry runs again. When a commit outcome is unknown the answer is **503** with `Sendora-Outcome: unknown`, and the web app retries with the same key.
+* Chunk uploads (`PATCH /api/uploads/{id}/files/{idx}`) and bodies over 1 MiB run without a key (`Sendora-Idempotency: unsupported`). Keys expire after 24 hours (maintenance job).
 
 ## `maintenanceMode`
 
@@ -115,7 +129,7 @@ Buckets live in `Server.securityBuckets` (max 4096 keys; `evictBuckets` drops ex
 11. `termsBlocked`: terms acceptance pending → only profile, acceptance, data export and deletion.
 12. `next.ServeHTTP(w, withUser(r, u))`.
 
-The middleware does 3–4 DB queries per request (revocation, user, session, guest invite) — all through `QueryRow`, so they are released before the handler runs.
+The middleware makes 3–4 repository calls per request (revocation, user, session, guest invite), each finished before the handler runs.
 
 ## `admin` middleware
 
@@ -145,7 +159,7 @@ All in `server.go`:
 
 ## Locks used by handlers
 
-`server.go` has four arrays of 64 mutexes, selected by `lockStripe(&locks, key)` (SHA-256 of the key):
+`server.go` has four arrays of 64 mutexes, selected by `lockStripe(&locks, key)` (SHA-256 of the key). Handlers take them through `s.stripe(&locks, key)` (`cluster.go`), which in the Cluster flavour also holds a shared lock of the same name (`ports.Lock`, at most 30 seconds' wait) so the critical section is exclusive across replicas:
 
 | Stripes | Key | Used for |
 |---|---|---|

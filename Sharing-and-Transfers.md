@@ -29,7 +29,7 @@ A **share** is a set of one or more files with its own link. To create one:
 2. Optionally set a name, a description, a password, an expiry, a download limit, and up to **20 recipient email addresses** with a message and the email language.
 3. Upload. When the upload is complete and verified, Sendora shows the link (and a QR code) and emails the recipients, if any.
 
-Limits on text fields: share name 200 characters, description 2,000, message 10,000. Names may not contain invisible formatting or text-direction override characters (zero-width joiners are allowed).
+Limits on text fields: share name 200 characters, description 2,000, message 10,000. Since 0.3.0 share names, descriptions, link IDs, password hashes, file names, paths and checksums and invitation recipients and messages are encrypted per row in the database (see [Encryption](Encryption)). Names may not contain invisible formatting or text-direction override characters (zero-width joiners are allowed).
 
 Your shares are listed under **My shares**, with their download history. Only the uploader can see, edit, extend or delete a share and read its download history. Administrators have no access to other users' shares (there is no "All shares" page since 0.1.2); anyone who has the link (and password, if set) can still open the public share page. If an account is deleted, its shares lose their owner and nobody can manage them; they expire and are cleaned up like any other share.
 
@@ -162,7 +162,7 @@ Since 0.1.5 the activity log is replaced by an always-on, tamper-evident [audit 
 
 For shares this means:
 
-- Share events (created, edited, expiry changed, expired, deleted, downloads, previews, integrity failures) name the share **only by number** (`share#N`), never by name, link ID or file name. An administrator can see when shares are created, changed or downloaded and by whom, but not what they are called or what they contain.
+- Share events (created, edited, expiry changed, expired, deleted, downloads, previews, integrity failures) name the share **only by number** (`share#N`), never by name, link ID or file name. Since 0.3.0 the actor, target and detail of every audit record are also encrypted in the database. An administrator can see when shares are created, changed or downloaded and by whom, but not what they are called or what they contain.
 - `download_started` is recorded for the first request of a download, at most once per share every 5 minutes. A modified chunk in an encrypted file is recorded as `file_decrypt_failed` (at most once per file per 10 minutes).
 - The recipient's IP address is stored in download records and audit records only while `audit_log_ip` is on (default off); the owner's download history never shows addresses.
 - A disabled account's share links answer like expired shares.
@@ -190,6 +190,8 @@ Files you select or drop **individually** are always uploaded, even if their nam
 4. On a **checksum mismatch** the server answers HTTP 409 and does **not** publish the share.
 5. A second chunk for the same upload while one is still being received gets `409` with `busy: true` and `Retry-After`; the browser waits and retries. A slow chunk no longer blocks other users.
 
+Mutating API requests accept an `Idempotency-Key` header (since 0.3.0; the web app sends one with every such request): a retry of a completed request gets the stored response instead of, for example, creating a share twice. Keys expire after 24 hours.
+
 Resuming works while the page stays open and the selected files are still available to the browser. It is not a persistent upload manager that survives arbitrary page reloads.
 
 API clients may leave out the expected checksums. The server then only records its own baseline checksum, which does not prove that the bytes it received match the client's original file. Files stored by older versions get their baseline on their first integrity-aware download.
@@ -205,7 +207,7 @@ API clients may leave out the expected checksums. The server then only records i
 | Share size versus download limit | A share larger than the per-download snapshot limit (`SENDORA_VERIFIED_DOWNLOAD_MAX_BYTES`, default 16 GiB) is refused with HTTP 413, because it could never be downloaded |
 | Storage quota | The owner's quota, see [Accounts-and-Authentication](Accounts-and-Authentication#storage-quotas) |
 
-The maximum share size is a per-share limit, separate from the user's storage quota (default 10 GB, stored plus reserved bytes). Neither is a bandwidth limit.
+The maximum share size is a per-share limit, separate from the user's storage quota (default 10 GB, stored plus reserved bytes). Neither is a bandwidth limit. Since 0.3.0 the interface shows sizes in decimal units (1 KB = 1000 bytes); the `max_share_size` setting itself still counts in units of 1,048,576 bytes.
 
 Unfinished upload sessions older than **24 hours** are removed automatically.
 
@@ -283,7 +285,7 @@ The interface never turns a failed verification into a success.
 | 507 | Not enough room in the data directory for the snapshot plus a 64 MiB margin |
 | 404 | A file is missing |
 | 413 | The download would exceed the snapshot limit |
-| 503 | No slot free, storage unavailable or preparation failed |
+| 503 | No slot free, storage unavailable or preparation failed, or the file is still encrypted under an old key (a file written by 0.2 that an administrator has not re-encrypted yet, see [Upgrades-and-Backups](Upgrades-and-Backups#upgrading-to-030)) |
 | 410 | The share has expired or its download limit is reached |
 
 A failure never results in unchecked bytes being served.

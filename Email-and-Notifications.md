@@ -38,11 +38,11 @@ There are seventeen editable mail events plus a fixed test email (nine of them w
 
 All mail is plain text (UTF-8, quoted-printable). Each message carries a `Message-ID` on the sender's domain and `Auto-Submitted: auto-generated`, which helps with spam filters.
 
-**Links in email need a public URL.** Emails containing links (shares, invitations, password reset, welcome, expiry warnings) are only built from the configured public URL: `APP_URL` or the `application_url` setting, which must be `https://` (plain `http://` only for `localhost`/loopback). Without one, such emails are skipped rather than sent with an untrustworthy link. Set `APP_URL` first; see [Configuration](Configuration#server-environment-variables).
+**Links in email need a public URL.** Emails containing links (shares, invitations, password reset, welcome, expiry warnings) are only built from the configured public URL: `APP_URL` or the `application_url` setting, which must be `https://` (plain `http://` only for `localhost`/loopback). Without one, such emails are skipped rather than sent with an untrustworthy link. Set `APP_URL` first; see [Configuration](Configuration#server-environment-variables). In [multi-tenant mode](Multi-Tenant) `APP_URL` is ignored: links use the organisation's primary domain.
 
 ## SMTP setup
 
-SMTP is configured under **Admin → Settings → Email (SMTP)**, or through `SENDORA_SMTP_*` variables (then the fields are read-only; see [Configuration](Configuration#smtp)). There are no other SMTP environment variables.
+SMTP is configured under **Admin → Settings → Email (SMTP)**, or through `SENDORA_SMTP_*` variables (then the fields are read-only; see [Configuration](Configuration#smtp)). In multi-tenant mode each organisation configures its own SMTP server; an organisation without one uses the platform's default SMTP server (`SENDORA_PLATFORM_SMTP_*` or the platform console), see [Multi-tenant](Multi-Tenant#configuration).
 
 1. **Host and port.** Enter the server your provider gives you. Default port: **587**.
 2. **Security mode.** Use the mode your provider specifies:
@@ -102,7 +102,7 @@ If SMTP is missing or invalid at the moment of sign-up, the request fails with H
 
 1. The visitor enters a username, a valid email address and a password. The password must satisfy the [account password policy](Configuration#accounts-and-registration) (default: at least 8 characters, at most 72 bytes).
 2. If `registration_email_domains` is set, the address must be in one of those exact domains (subdomains are not included).
-3. Sendora emails a **six-digit code**. Public sign-up **always** requires email verification, regardless of the legacy `require_email_verification` setting.
+3. Sendora emails an **eight-digit code**. Public sign-up **always** requires email verification, regardless of the legacy `require_email_verification` setting.
 4. The new user must enter the code before they can sign in. Codes expire after **30 minutes**. Verification attempts are limited (5 per 30 minutes) and a new code can be requested at most once per minute.
 5. Registrations that are never verified are deleted automatically after **48 hours**, so they cannot squat on usernames or addresses.
 
@@ -110,7 +110,7 @@ Privacy: a username that is already taken is reported (usernames are visible to 
 
 ### Usernames are not case-sensitive
 
-`Admin`, `admin` and `ADMIN` are the same account for signing in and for uniqueness; the capitalisation typed at creation is kept for display. This covers ASCII letters (A–Z); other alphabets are compared exactly. If an older database already contains names that differ only by letter case, a warning is logged at startup and the unique index is skipped until you rename them; sign-in then prefers the exact-case match.
+`Admin`, `admin` and `ADMIN` are the same account for signing in and for uniqueness; the capitalisation typed at creation is kept for display. Since 0.3.0 user names and email addresses are found through keyed blind indexes over the Unicode-normalised, case-folded value, so matching is case-insensitive for every alphabet, not only A–Z.
 
 ### Before you open registration
 
@@ -215,7 +215,7 @@ A variable that is not filled in for an event renders as empty text.
 ### Adding a language and translating
 
 1. Enter a **Language code** (for example `it`, `pt-br` or `zh-hant`) and a human-readable **Language name**, then click **Add email language**.
-2. Select the new target language and a mail event: file delivery, download starts, expiry warnings, password reset, verification, upload invitations, completed invited uploads, or the welcome email.
+2. Select the new target language and one of the seventeen mail events (see the [overview](#overview-which-emails-sendora-sends)).
 3. Select a **source language**. Its subject and body appear read-only beside the editable translation. **Copy source to translation** asks for confirmation and only changes the current event. Then translate the text yourself.
 4. **Keep placeholders exactly**, including spelling and braces, such as `{{.Code}}`, `{{.URL}}` and `{{.ShareName}}`. Translate the surrounding text, never the variable names. Keep verification codes and reset links in their events so recipients can complete their actions.
 5. Click **Save**, **Save and preview**, or **Save and send test to my email**. Preview and test save the current translation first; the test goes only to the signed-in administrator.
@@ -260,13 +260,13 @@ You can move a whole language as one JSON file, for example to send it to a tran
 }
 ```
 
-This example is shortened to one event. A real import **must contain every event key**: `share_created`, `share_downloaded`, `share_expiring`, `password_reset`, `verify_email`, `reverse_invite`, `reverse_completed`, and optionally `welcome`.
+This example is shortened to one event. A real import **must contain these event keys**: `share_created`, `share_downloaded`, `share_expiring`, `password_reset`, `verify_email`, `reverse_invite` and `reverse_completed`. The events added later (`welcome` and the nine account-security events such as `new_signin` and `password_expiry_warning`) are optional; missing ones keep their current text.
 
 - Keep `format`, `version`, the event keys, the `subject`/`body` field names and all placeholders unchanged.
 - To create another language, change `language` and `name` and translate every subject and body.
 - Keep valid JSON escaping (for example `\n` for line breaks inside a body).
 - Empty strings keep the English fallback.
-- Files exported by an older version without the `welcome` event still import; that event then keeps its current text.
+- Files exported by an older version without the optional events still import; those events then keep their current text.
 
 ### Import
 
@@ -304,6 +304,7 @@ The share owner receives a **Download starts** email when a download of their sh
 
 - Notifications go through a persistent queue that survives restarts, with at most **1,000** pending jobs.
 - If the queue is full, the download is **refused before serving** with HTTP 503 and `Retry-After`.
+- A mail is sent only after the worker's claim on the job has been committed to the database; an unknown commit outcome is logged and counted in `sendora_commit_outcome_unknown_total`, and the job is retried later.
 - Delivery is attempted at most **three times**, with retry delays of 30 and 60 seconds. After that the job is marked failed; only the newest 1,000 failed jobs are kept.
 - Delivery is **at-least-once**: a crash after the SMTP server accepted the mail but before Sendora recorded it can cause a duplicate. Successful delivery is not guaranteed.
 - Other template mail does **not** have this persistent retry behaviour.

@@ -4,11 +4,14 @@
 - [Release notes](Release-Notes)
 
 **Install**
+- [Choosing a flavour](https://github.com/sendora-app/sendora/blob/main/docs/CHOOSING-A-FLAVOUR.md)
 - [Docker](Installation-Docker)
 - [Docker Compose](Installation-Docker-Compose)
 - [Docker in depth](Docker-Deployment)
 - [Kubernetes (minimal)](Installation-Kubernetes)
 - [Kubernetes (production)](Kubernetes-Deployment)
+- [Helm chart](https://github.com/sendora-app/sendora/blob/main/docs/helm.md)
+- [Cluster flavour (preview)](https://github.com/sendora-app/sendora/blob/main/docs/cluster/QUICKSTART.md)
 - [From source](Installation-From-Source)
 
 **Run and administer**

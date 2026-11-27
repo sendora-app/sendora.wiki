@@ -1,4 +1,4 @@
-Features and documents for audits, access reviews and data-protection requests (since 0.1.5), and where to find the compliance documentation.
+Features and documents for audits, access reviews and data-protection requests, and where to find the compliance documentation. In the multi-tenant and Cluster flavours everything on this page applies per tenant.
 
 > Sendora has **not** been independently audited or penetration tested. Nothing here is a certification. The operator of a deployment is responsible for its own controls (see the shared-responsibility matrix below).
 
@@ -25,6 +25,8 @@ The repository keeps the documents an auditor, security officer or data-protecti
 | [Personal data](https://github.com/sendora-app/sendora/blob/main/docs/compliance/PERSONAL-DATA.md) | Personal-data inventory: purpose, retention, deletion, data-subject rights |
 | [Audit events](https://github.com/sendora-app/sendora/blob/main/docs/compliance/AUDIT-EVENTS.md) | Complete catalogue of audit actions and the `chain_head` heartbeat |
 | [Vulnerability and dependency management](https://github.com/sendora-app/sendora/blob/main/docs/compliance/VULNERABILITY-AND-DEPENDENCY-MANAGEMENT.md) | Scanning, Dependabot, supported versions, response goals, release signing |
+| [Encryption](https://github.com/sendora-app/sendora/blob/main/docs/ENCRYPTION.md) | What is encrypted per column, key hierarchy, key rotation, what each compromise exposes |
+| [Choosing a flavour](https://github.com/sendora-app/sendora/blob/main/docs/CHOOSING-A-FLAVOUR.md) | Single-tenant, multi-tenant and Cluster compared, including which encryption layers each has |
 | [Threat model](https://github.com/sendora-app/sendora/blob/main/docs/THREAT-MODEL.md) | Assets, actors, security properties with code and test references, residual risks |
 | [File format](https://github.com/sendora-app/sendora/blob/main/docs/FILE-FORMAT.md) | Specification of the encrypted file format, with test vectors |
 | [SECURITY.md](https://github.com/sendora-app/sendora/blob/main/SECURITY.md) | Reporting vulnerabilities, response goals, verifying release images |
@@ -69,8 +71,11 @@ Erasure deletes shares and files, upload sessions, invitations and their guest a
 - **Audit records** written while the account existed keep the former username until the audit retention (90–365 days) removes them. The audit log is a tamper-evident chain kept for the security of the service and the accountability of administrators (GDPR art. 6(1)(f); art. 17(3)(e)), so it is not rewritten.
 - **Backups** made before the erasure contain the account until they are rotated out (`backup_keep`) or deleted.
 - Copies already **forwarded** to syslog or a webhook are outside Sendora.
+- In the Cluster flavour a tenant that uses its own key (tenant-managed KEK) can make all its data, backups included, unreadable by destroying that key (crypto-shredding).
 
 **Data minimisation:** client addresses are stored in audit records, sessions and download records only while `audit_log_ip` is on (default off); stored download addresses are cleared otherwise.
+
+**Encryption of personal data:** besides the encrypted database file (Community flavours) and the encrypted share files, personal data is encrypted per row with the tenant's own keys: user names, e-mail addresses, password hashes and history, TOTP secrets, share names and descriptions, file names, invitation recipients and messages, session user agents and addresses, and the audit log's actor, target and detail. Lookups use keyed blind indexes. IDs, timestamps, statuses, counters and exact file sizes stay in plaintext. Tenant administrators can rotate the keys under **Admin → Keys**. Details: [Encryption](Encryption) and [`docs/ENCRYPTION.md`](https://github.com/sendora-app/sendora/blob/main/docs/ENCRYPTION.md#2-what-is-encrypted).
 
 Full inventory: [PERSONAL-DATA.md](https://github.com/sendora-app/sendora/blob/main/docs/compliance/PERSONAL-DATA.md).
 
@@ -90,8 +95,9 @@ All four are under Admin → Settings or `SENDORA_*` variables ([Configuration](
 | Evidence | How to get it |
 |---|---|
 | Audit log and export | Admin → Audit log (or `/audit` as auditor); CSV/JSON Lines with chain hashes. See [Audit log](Audit-Log) |
-| Chain verification | Chain status in the interface, readiness check `audit_chain`, offline `sendora-db audit-verify` |
+| Chain verification | Chain status in the interface, readiness check `audit_chain`, offline `sendora-db audit-verify` (a chain written by 0.2 does not verify after the upgrade, see [Audit log](Audit-Log#upgrading-from-02)) |
 | Off-host audit copy | Forwarding to standard output, syslog or webhook with a chain-head heartbeat |
 | Access review | Admin → Access review export |
+| Key status | Admin → Keys or `GET /api/admin/keys`: per purpose the active version, state, fingerprint and values still on older versions (never key material); key events in the audit log |
 | File integrity | `sendora-db verify-files -source <db> -key-file <key> -data-dir <dir> [-json] [-all]` (see [Encryption](Encryption)) |
 | Image provenance | cosign signature and GitHub attestations of the release image (see [Security notes](Security-Notes#verifying-release-images)) |

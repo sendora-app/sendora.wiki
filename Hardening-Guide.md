@@ -2,6 +2,8 @@ A step-by-step guide to running Sendora securely in production, with the reason 
 
 > **Read this first.** Sendora was written largely by an AI coding assistant for a maintainer who is not a software developer. It has automated tests but has **not** been audited or penetration tested by an independent security professional. Hardening reduces risk; it does not replace a review. See [Security Notes](Security-Notes) for the security model and [Known limitations](#8-known-limitations-to-account-for) below.
 
+This page describes Sendora 0.3 and mainly the Community flavours (single-tenant and multi-tenant, SQLite with SQLCipher). The Cluster flavour (several replicas on Kubernetes with PostgreSQL on CloudNativePG; preview) has its own prerequisites and security notes in the [Cluster quickstart](https://github.com/sendora-app/sendora/blob/main/docs/cluster/QUICKSTART.md) and [docs/helm.md](https://github.com/sendora-app/sendora/blob/main/docs/helm.md#9-security-notes); see [Choosing a flavour](https://github.com/sendora-app/sendora/blob/main/docs/CHOOSING-A-FLAVOUR.md).
+
 Throughout this page `files.example.com` is the public host name, `X.Y.Z` is a released Sendora version, and `192.0.2.x` / `10.x` are example addresses. Replace them with your own.
 
 ## Contents
@@ -35,8 +37,10 @@ Work through this list before you open DNS, the firewall or the Ingress to the i
 | 10 | SMTP and login providers have been tested with real accounts, including a failure case (wrong password, disabled user). | Automated tests do not prove that your mail server or identity provider is configured correctly. |
 | 11 | The [audit log](Audit-Log) is forwarded off the host (standard output to your log collector, syslog or a webhook), and you have checked the chain once with `sendora-db audit-verify`. | A copy outside the server survives an attacker who controls it. See [6.9](#69-audit-log). |
 | 12 | The image you run is verified (cosign signature, provenance) and pinned by digest. | Proves it was built by the project's release workflow. See [4.4](#44-verify-the-image-signature-provenance-and-sbom). |
-| 13 | With an object store (0.2.0): the bucket is private, TLS-only, versioned or soft-deleted, and Sendora's credentials are limited to its bucket or prefix (or a workload identity is used). | The provider holds every share file (encrypted). See [6.13](#613-object-storage). |
-| 14 | In multi-tenant mode (0.2.0): the console requires an authenticator (`platform_mfa_required=true`), wildcard TLS is in place, and the master key has an off-site copy. | A console password controls every tenant; the master key protects every tenant. See [6.14](#614-multi-tenant-platforms). |
+| 13 | With an object store: the bucket is private, TLS-only, versioned or soft-deleted, and Sendora's credentials are limited to its bucket or prefix (or a workload identity is used). | The provider holds every share file (encrypted). See [6.13](#613-object-storage). |
+| 14 | In multi-tenant mode: the console requires an authenticator (`platform_mfa_required=true`), wildcard TLS is in place, and the master key has an off-site copy. | A console password controls every tenant; the master key protects every tenant. See [6.14](#614-multi-tenant-platforms). |
+| 15 | After an upgrade from 0.2: the database is converted with `sendora-db upgrade-encryption` and no legacy share files remain (Admin → Keys shows none waiting; `sendora-db verify-files` reports no `legacy-key`). | Unconverted 0.2 files are refused (HTTP 503) and stay under the old key derivation. See [7.1](#71-updates) and [6.15](#615-encryption-keys-and-rotation). |
+| 16 | In Kubernetes, the recommended NetworkPolicies from `deploy/networkpolicy.yaml` are applied (they are not part of the manifests) and your CNI enforces them. | Without them any pod can reach Sendora and forge `X-Forwarded-For` from a trusted range. See [5.3](#53-networkpolicy). |
 
 ---
 
@@ -46,7 +50,7 @@ Sendora has these secrets:
 
 | Secret | How Sendora reads it | Recoverable if lost? |
 |---|---|---|
-| Database key | File named by `SENDORA_DB_KEY_FILE` (required) | **No.** The database, every database backup and the encrypted share files become unreadable. |
+| Database key (in multi-tenant mode: the master key) | File named by `SENDORA_DB_KEY_FILE` (required) | **No.** The database, every database backup and the encrypted share files become unreadable. |
 | Session signing secret | Generated and stored in the encrypted database, or `JWT_SECRET` / `JWT_SECRET_FILE` | Yes, but everyone is signed out. |
 | SMTP password | `SENDORA_SMTP_PASSWORD_FILE` (or `SENDORA_SMTP_PASS_FILE`), or the admin screen | Yes, set a new one. |
 | Login provider client secrets | `SENDORA_PROVIDER_<ID>_CLIENT_SECRET_FILE`, or the admin screen | Yes, rotate at the provider. |
@@ -55,7 +59,7 @@ Sendora has these secrets:
 
 ### 2.1 The database key
 
-The key encrypts the SQLite database (with SQLCipher), its write-ahead log, every new database backup and, since 0.1.2, the stored share files (through a key per file derived from it; see [Encryption](Encryption)). It is checked strictly at start:
+The key encrypts the SQLite database (with SQLCipher), its write-ahead log and every new database backup. Since 0.3.0 a key encryption key derived from it also wraps the database's own versioned data keys: sensitive columns (user names, e-mail addresses, password hashes, share and file names, settings, audit details, ...) are encrypted per row, share files are encrypted under the `files` data key and the audit chain is authenticated under the `audit-mac` key. One key file protects everything; see [Encryption](Encryption) and [ENCRYPTION.md](https://github.com/sendora-app/sendora/blob/main/docs/ENCRYPTION.md). In multi-tenant mode the file is the master key from which every tenant's database key is derived. It is checked strictly at start:
 
 - It must be a **regular file** containing **exactly 32 raw bytes** (not hex, not base64, no trailing newline).
 - Its permissions must have **no group-write and no "other" bits** (`mode & 0027 == 0`). `0400`, `0600` and `0440` are fine.
@@ -91,12 +95,15 @@ sudo chmod 0440 database.key
 - generate a new key for an existing database (it will not open; Sendora never overwrites an unreadable database);
 - store the key in the same backup archive as the data. Anyone who has both can read the database.
 
-**Rotation limits.** There is no in-place "rekey" command. **Once share files have been uploaded with 0.1.2 or later, the key cannot be rotated at all:** those files are encrypted with keys derived from the database key, and a database import re-encrypts only the database, not the files, so they would be unreadable under a new key. Only an instance without such files (all files uploaded before 0.1.2, or none) can move to a new key, through a database import:
+**Split custody.** `sendora-db shamir-split -key-file database.key` prints Shamir shares (default 3 of 5, `-threshold` and `-shares` change it) for separate offline custody; `sendora-db shamir-combine -destination <new file> -shares a,b,c` rebuilds the file.
 
-1. Make an encrypted backup with the old key (Admin → Backups) and a copy of the `shares/` folder.
-2. Start a fresh instance with the **new** key and an empty data folder (`SENDORA_DB_INITIALIZE=true` for that first start only), finish setup with a temporary administrator.
-3. Admin → Backups → Import database: choose the old backup and enter the **old** key (64 hex characters or the key file). The data is re-encrypted with the new key. Everyone signs in again; the signing secret and sessions are cleared.
-4. Copy the share folders into `DATA_DIR/shares/` (the import review shows how many files are missing).
+**Rotation.** The data keys under the database key (`data`, `index`, `secrets`, `audit-enc`, `files`) are rotated online in **Admin → Keys** or offline with `sendora-db rotate-key` ([6.15](#615-encryption-keys-and-rotation)). The key file itself has no in-place "rekey" command; it is changed through a database import into a fresh instance:
+
+1. Convert any share files still written by 0.2 first (**Admin → Keys → Convert legacy files**): they use a key derived from the old database key and would be unreadable afterwards.
+2. Make an encrypted backup with the old key (Admin → Backups) and a copy of the `shares/` folder (with local storage).
+3. Start a fresh instance with the **new** key and an empty data folder (`SENDORA_DB_INITIALIZE=true` for that first start only), finish setup with a temporary administrator.
+4. Admin → Backups → Import database: choose the old backup and enter the **old** key (64 hex characters or the key file). The data is re-encrypted with the new key, and the column layer is re-keyed; the `files`, `audit-mac` and `audit-enc` keys are carried over, so stored files stay readable and the audit chain stays verifiable. Everyone signs in again; the signing secret and sessions are cleared.
+5. Copy the share folders into `DATA_DIR/shares/` (the import review shows how many files are missing).
 
 Old backups stay readable only with the old key, so keep the old key as long as you keep those backups. Plan a rotation like a migration and test it on a copy first. Details: [Upgrades and Backups](Upgrades-and-Backups).
 
@@ -339,7 +346,7 @@ The administrator-only endpoints are mixed with user endpoints under `/api/`. No
 
 ```nginx
 # Administrator-only API, reachable only from the office network (192.0.2.0/24)
-location ~ ^/api/(settings|users(?!/me)|auth-providers|backups|ip-bans|logs|audit|access-review|stats|themes|backgrounds|ui-languages|email-templates|email-languages)(/|$) {
+location ~ ^/api/(admin|settings|users(?!/me)|auth-providers|backups|ip-bans|logs|audit|access-review|stats|themes|backgrounds|ui-languages|email-templates|email-languages|storage|multitenant)(/|$) {
     allow 192.0.2.0/24;
     deny  all;
     proxy_pass http://127.0.0.1:8080;
@@ -488,7 +495,7 @@ Images up to and including 0.1.4 were published before signing was introduced an
 
 ## 5. Kubernetes hardening
 
-Start from the example [deploy/kubernetes.yaml](https://github.com/sendora-app/sendora/blob/main/deploy/kubernetes.yaml); it already contains most of what follows. Since 0.1.5 it creates the `sendora` namespace with Pod Security "restricted" enforced, a dedicated `sendora` ServiceAccount with `automountServiceAccountToken: false`, and default-deny NetworkPolicies. Full installation steps: [Kubernetes Deployment](Kubernetes-Deployment).
+Start from the example [deploy/kubernetes.yaml](https://github.com/sendora-app/sendora/blob/main/deploy/kubernetes.yaml) (or `deploy/kubernetes-multi-tenant.yaml`); it already contains most of what follows. It creates the `sendora` namespace with Pod Security "restricted" enforced and a dedicated `sendora` ServiceAccount with `automountServiceAccountToken: false`. Since 0.3.0 the NetworkPolicies are **not** part of the manifest: they are in the separate files `deploy/networkpolicy.yaml` and `deploy/networkpolicy-multi-tenant.yaml`, to apply when your CNI enforces NetworkPolicy ([5.3](#53-networkpolicy)). The [Helm chart](https://github.com/sendora-app/sendora/blob/main/docs/helm.md) (`deploy/helm/sendora`, all three flavours) renders restricted-PSS pods as well; its NetworkPolicy is off by default (`networkPolicy.enabled`). Full installation steps: [Kubernetes Deployment](Kubernetes-Deployment).
 
 ### 5.1 Pod and container `securityContext`
 
@@ -539,7 +546,7 @@ Why: `automountServiceAccountToken: false` removes the API token an attacker cou
 
 ### 5.2 Pod Security "restricted"
 
-The example Deployment (without the commented init container) meets the **restricted** Pod Security Standard, and since 0.1.5 the manifest's `Namespace` object already carries the `enforce`, `audit` and `warn` labels for `restricted`. For a namespace you create yourself, label it:
+The example Deployment (without the commented init container) meets the **restricted** Pod Security Standard, and the manifest's `Namespace` object already carries the `enforce`, `audit` and `warn` labels for `restricted`. For a namespace you create yourself, label it:
 
 ```sh
 kubectl label namespace sendora \
@@ -557,9 +564,11 @@ kubectl label namespace sendora \
 
 ### 5.3 NetworkPolicy
 
-Start with a default deny, then allow only what Sendora needs. NetworkPolicies need a CNI plugin that enforces them (Calico, Cilium and most managed offerings do).
+Start with a default deny, then allow only what Sendora needs. NetworkPolicies need a CNI plugin that enforces them (Calico, Cilium, Antrea and most managed offerings do); on a CNI that does not (kindnet, plain Flannel, ...) Kubernetes accepts them and silently ignores them, so check yours before relying on them.
 
-Since 0.1.5 `deploy/kubernetes.yaml` ships this: a `default-deny` policy for the namespace and a `sendora` policy that allows ingress on port 8080 only from the namespace of your ingress controller, and egress only to cluster DNS, HTTPS (443) and SMTP (587, 465) to any address except link-local `169.254.0.0/16`. **Replace the placeholder** `kubernetes.io/metadata.name: ingress-controller-namespace` with your controller's or gateway's namespace before applying, or all traffic to Sendora is blocked. Narrow the HTTPS and SMTP rules as below, or remove them when you use no login provider or no mail. The examples below show a stricter variant.
+NetworkPolicies are **recommended, but not applied by default**. Since 0.3.0 the manifests contain none; the recommended policies are in [`deploy/networkpolicy.yaml`](https://github.com/sendora-app/sendora/blob/main/deploy/networkpolicy.yaml) (single-tenant) and [`deploy/networkpolicy-multi-tenant.yaml`](https://github.com/sendora-app/sendora/blob/main/deploy/networkpolicy-multi-tenant.yaml) (multi-tenant), applied with `kubectl apply -f deploy/networkpolicy.yaml` after the manifest. Re-applying a 0.3 manifest does not delete policies that an earlier manifest created. For the Cluster flavour see the [Cluster quickstart](https://github.com/sendora-app/sendora/blob/main/docs/cluster/QUICKSTART.md#45-networkpolicy-recommended-not-applied); the Helm chart renders its own variant with `networkPolicy.enabled: true`.
+
+`deploy/networkpolicy.yaml` contains a `default-deny` policy for the namespace and a `sendora` policy that allows ingress on port 8080 only from the namespace of your ingress controller, and egress only to cluster DNS, HTTPS (443) and SMTP (587, 465) to any address except link-local `169.254.0.0/16`. **Replace the placeholder** `kubernetes.io/metadata.name: ingress-controller-namespace` with your controller's or gateway's namespace before applying, or all traffic to Sendora is blocked. Narrow the HTTPS and SMTP rules as below, or remove them when you use no login provider or no mail. The examples below show a stricter variant.
 
 **Ingress: only from the Ingress controller.** This also makes it safe to put the controller's pod network in `SENDORA_TRUSTED_PROXIES`, because no other pod can reach Sendora and forge `X-Forwarded-For`.
 
@@ -571,7 +580,9 @@ metadata:
   namespace: sendora
 spec:
   podSelector: {}
-  policyTypes: [Ingress, Egress]
+  policyTypes:
+    - Ingress
+    - Egress
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -582,7 +593,8 @@ spec:
   podSelector:
     matchLabels:
       app: sendora
-  policyTypes: [Ingress]
+  policyTypes:
+    - Ingress
   ingress:
     - from:
         - namespaceSelector:
@@ -610,7 +622,8 @@ spec:
   podSelector:
     matchLabels:
       app: sendora
-  policyTypes: [Egress]
+  policyTypes:
+    - Egress
   egress:
     # DNS
     - to:
@@ -621,20 +634,24 @@ spec:
             matchLabels:
               k8s-app: kube-dns
       ports:
-        - { protocol: UDP, port: 53 }
-        - { protocol: TCP, port: 53 }
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
     # SMTP relay (use your server's address and SENDORA_SMTP_PORT: 587, 465 or 25)
     - to:
         - ipBlock:
             cidr: 192.0.2.25/32
       ports:
-        - { protocol: TCP, port: 587 }
+        - protocol: TCP
+          port: 587
     # Identity provider (HTTPS). Replace with your provider's ranges or an egress proxy.
     - to:
         - ipBlock:
             cidr: 192.0.2.0/24
       ports:
-        - { protocol: TCP, port: 443 }
+        - protocol: TCP
+          port: 443
 ```
 
 Notes:
@@ -642,8 +659,8 @@ Notes:
 - Sendora contacts the identity provider from the server (discovery, token exchange, signing keys) for OIDC, Entra, Google and GitHub logins. Large providers such as Microsoft Entra ID use many, changing IP ranges, which plain NetworkPolicy (IP-based) handles poorly. Options: a CNI with **FQDN policies** (Cilium `toFQDNs`, Calico DNS policies) allowing for example `login.microsoftonline.com`, or an **egress HTTP proxy**. Since 0.1.5 provider requests **no longer use `HTTP_PROXY`/`HTTPS_PROXY`**, so an egress proxy must be transparent; SMTP does not use a proxy either.
 - Since 0.1.5 outgoing OpenID Connect requests time out after 5 seconds, follow at most 3 redirects and refuse loopback, link-local and cloud-metadata addresses after DNS resolution. Private (RFC 1918) networks stay reachable on purpose, so an egress policy is still your defence if an administrator account is misused to point a provider at an internal address.
 - Without login providers and SMTP, egress can be DNS only (or nothing at all).
-- With an object store (0.2.0) allow egress to the provider's endpoints (TCP 443; a MinIO on port 9000 needs its own rule). GKE workload identity also needs `169.254.169.254/32` port 80, which the example policy blocks. See [Storage backends](Storage-Backends#kubernetes-and-network).
-- In multi-tenant mode the SSRF guard refuses private targets for tenant-configured servers in the application itself; keep the egress policy anyway as the second layer.
+- With an object store allow egress to the provider's endpoints (TCP 443; a MinIO on port 9000 needs its own rule). GKE workload identity also needs `169.254.169.254/32` port 80, which the example policy blocks. See [Storage backends](Storage-Backends#kubernetes-and-network).
+- In multi-tenant mode the SSRF guard refuses private targets for tenant-configured servers in the application itself; keep the egress policy anyway as the second layer. It matters more there, because tenant administrators choose SMTP, sign-in and webhook targets.
 
 ### 5.4 Resources, replicas and disruptions
 
@@ -667,7 +684,7 @@ spec:
               ephemeral-storage: 2Gi     # the 1Gi /tmp emptyDir plus container logs
 ```
 
-- **Exactly one replica, `Recreate` strategy.** Sendora uses SQLite and process-local jobs, locks and rate-limit counters. Two pods on the same data would corrupt state; `RollingUpdate` would briefly run two. Never add a HorizontalPodAutoscaler.
+- **Exactly one replica, `Recreate` strategy** (single and multi flavours). Sendora uses SQLite and process-local jobs, locks and rate-limit counters. Two pods on the same data would corrupt state; `RollingUpdate` would briefly run two. Never add a HorizontalPodAutoscaler. Only the Cluster flavour runs several web and controller replicas ([Cluster quickstart](https://github.com/sendora-app/sendora/blob/main/docs/cluster/QUICKSTART.md)).
 - **Requests and limits** keep one tenant from starving the node and protect Sendora from noisy neighbours. The `/tmp` `emptyDir` has `sizeLimit: 1Gi`.
 - **PodDisruptionBudget.** With one replica, a PDB of `minAvailable: 1` (or `maxUnavailable: 0`) **blocks node drains forever** and stalls cluster upgrades. Either do not create a PDB and accept a short outage during a drain, or plan maintenance windows. A brief restart is safe: Sendora shuts down gracefully within the 60 s grace period, uploads resume from the last chunk, and rate-limit counters reset (address blocks are stored in the database and survive).
 
@@ -679,7 +696,8 @@ spec:
 apiVersion: apiserver.config.k8s.io/v1
 kind: EncryptionConfiguration
 resources:
-  - resources: ["secrets"]
+  - resources:
+      - secrets
     providers:
       - kms:
           apiVersion: v2
@@ -688,7 +706,7 @@ resources:
       - identity: {}
 ```
 
-**RBAC.** Sendora needs no Kubernetes API permissions; the example manifest uses its own `sendora` ServiceAccount with no roles bound and `automountServiceAccountToken: false`. The bigger risk is people:
+**RBAC.** The single and multi flavours need no Kubernetes API permissions; the example manifest uses its own `sendora` ServiceAccount with no roles bound and `automountServiceAccountToken: false`. (The Cluster flavour's controllers need a Role for Leases and TokenReview; web pods hold no master key. See [docs/helm.md](https://github.com/sendora-app/sendora/blob/main/docs/helm.md#9-security-notes).) The bigger risk is people:
 
 - `get`/`list` on **Secrets** in the namespace reveals the database key.
 - `pods/exec`, `pods/attach` and `pods/portforward` give a shell or a direct connection that bypasses the Ingress and NetworkPolicies.
@@ -704,15 +722,33 @@ metadata:
   name: sendora-operator
   namespace: sendora
 rules:
-  - apiGroups: [""]
-    resources: ["pods", "pods/log", "services", "persistentvolumeclaims", "configmaps", "events"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["apps"]
-    resources: ["deployments"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["apps"]
-    resources: ["deployments/scale"]
-    verbs: ["get"]
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+      - pods/log
+      - services
+      - persistentvolumeclaims
+      - configmaps
+      - events
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - apps
+    resources:
+      - deployments
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - apps
+    resources:
+      - deployments/scale
+    verbs:
+      - get
 # No secrets, no pods/exec, no pods/portforward, no deployment updates.
 ```
 
@@ -846,7 +882,7 @@ Built in and not configurable: a signed-in user may send notification and invita
 
 ### 6.9 Audit log
 
-Since 0.1.5 the audit log is **always on** and tamper-evident: every record is chained to the previous one with an HMAC-SHA256 keyed from the database key, so editing, deleting, inserting or reordering a record is detected at a definite sequence number. Details: [Audit log](Audit-Log).
+The audit log is **always on** and tamper-evident: every record is chained to the previous one with an HMAC-SHA256 keyed with the `audit-mac` data key (wrapped under the key derived from the database key), so editing, deleting, inserting or reordering a record is detected at a definite sequence number. Since 0.3.0 the actor name, target and detail of each record are also encrypted per row under the `audit-enc` key. A chain written by 0.2 does not verify under the new `audit-mac` key after the upgrade; the records stay. Details: [Audit log](Audit-Log).
 
 | Setting | Default | Notes |
 |---|---|---|
@@ -890,7 +926,7 @@ Before you switch:
 
 ### 6.13 Object storage
 
-Since 0.2.0 share files can live in an S3-compatible service, Azure Blob Storage or Google Cloud Storage ([Storage backends](Storage-Backends)). Sendora encrypts every file before upload, so the provider never sees contents, names or keys; it does see sizes and access times.
+Share files can live in an S3-compatible service, Azure Blob Storage or Google Cloud Storage ([Storage backends](Storage-Backends)). Sendora encrypts every file before upload, so the provider never sees contents, names or keys; it does see sizes and access times.
 
 | Measure | Why |
 |---|---|
@@ -911,12 +947,26 @@ Changing storage settings, testing and migrating require a step-up and are audit
 | Keep `platform_mfa_required=true` (default) | Without a second factor a stolen console password controls every tenant |
 | Limit platform administrators; review the platform audit log | Every console action is recorded there (and tenant-affecting ones in the tenant's log) |
 | Reach the console only from trusted networks if possible (`admin.<base domain>` at the proxy) | The console is the most powerful interface |
-| Protect the master key like the database key, with an off-site copy | It derives every tenant's database key |
+| Protect the master key like the database key, with an off-site copy | It derives every tenant's database key and, from that, its column, file and audit keys |
+| Use the console's **Key management** tab after an incident | It shows each tenant's key status and forces a rotation for one or all tenants (step-up, written reason, audited, `SENDORA_KEY_OPS_PER_HOUR`); it never shows key material |
 | Leave *Allow private network targets* off unless a tenant needs it | The SSRF guard keeps tenants away from the platform's network |
 | Set storage limits for platform-provided storage and user quotas | Prevents one tenant from filling the platform's disk or bucket |
 | Use `SENDORA_<SETTING>` variables for platform-wide policy (for example `SENDORA_MFA_POLICY=required`) | They apply to every tenant and are read-only there |
 
 See [Multi-tenant](Multi-Tenant#security-and-isolation).
+
+### 6.15 Encryption keys and rotation
+
+Since 0.3.0 every database (each tenant's in multi-tenant mode) keeps versioned data keys for column encryption (`data`), blind indexes (`index`), settings secrets (`secrets`), audit text (`audit-enc`) and share files (`files`), plus the fixed `audit-mac` key, under an authenticated control log that is verified at every start: a database whose log or keys do not verify is refused.
+
+| Measure | Why |
+|---|---|
+| Rotate keys after an incident or by policy in **Admin → Keys** (or `POST /api/admin/keys/rotate`; offline `sendora-db rotate-key`) | A background job re-encrypts values in batches, rebuilds blind indexes or rewrites files; a concurrent write is never lost |
+| Retire old versions once nothing uses them (**Retire**, `sendora-db retire-key`) | A retired version can no longer decrypt anything |
+| Keep `SENDORA_KEY_OPS_PER_HOUR` at its default (10) | Limits what a stolen administrator session can start |
+| Run **Convert legacy files** after an upgrade from 0.2 (or `sendora-db files-reencrypt`) | Moves 0.2 files under the `files` key |
+
+Rotate, retire and convert need a fresh step-up and are audited; the screens and APIs show versions, states and fingerprints, never key material. `audit-mac` cannot be rotated. What column encryption does and does not protect (for example sizes, timestamps and IDs stay in plaintext) is in [ENCRYPTION.md](https://github.com/sendora-app/sendora/blob/main/docs/ENCRYPTION.md#7-honest-limits).
 
 ---
 
@@ -929,9 +979,11 @@ Only the latest release receives security fixes. For each update:
 1. Read the [changelog](https://github.com/sendora-app/sendora/blob/main/CHANGELOG.md).
 2. Make a full backup ([7.2](#72-backups-and-restore-tests)).
 3. Change the pinned version (and digest), verify the signature ([4.4](#44-verify-the-image-signature-provenance-and-sbom)), check the SBOM if you scan images, pull and restart.
-4. Watch the log. Migrations run at start and only add tables and columns; going back means restoring the backup.
+4. Watch the log. Migrations run at start; going back means restoring the backup.
 
 **Upgrading to 0.1.5** signs everyone out once (tokens are now signed with derived keys), and its new defaults (`mfa_policy` `optional`, password maximum age 365 days) apply only to new installations; an upgraded installation keeps its stored values and starts with password maximum age 0. The old `logging_enabled` / `log_retention_hours` settings and their variables are ignored and the old 24-hour event log is dropped: remove them from your ConfigMap or `sendora.env`.
+
+**Upgrading to 0.3.0** is breaking for existing data ([upgrade notes](https://github.com/sendora-app/sendora/blob/main/docs/CHOOSING-A-FLAVOUR.md#upgrading-from-02-to-03)). Without `SENDORA_FLAVOUR`, 0.3 starts in the mode 0.2 used. A 0.2 database is refused until it is converted offline with `sendora-db upgrade-encryption -source /data/sendora.db -data-dir /data` (in multi-tenant mode first `sendora-db upgrade-encryption -platform -data-dir /data`, then every tenant with `-tenant <id>`); the tool writes a safety copy first. Share files written by 0.2 are refused (HTTP 503) until **Admin → Keys → Convert legacy files** or `sendora-db files-reencrypt` has converted them. The 0.2 audit chain does not verify under the new key. In Kubernetes the NetworkPolicies moved to `deploy/networkpolicy*.yaml` ([5.3](#53-networkpolicy)). Delete the safety copies once you have checked the installation.
 
 **Upgrading to 0.2.0** changes nothing by default (local storage, single-tenant); `sendora-db` becomes a link to the main binary in the image. See [Upgrades and Backups](Upgrades-and-Backups#upgrading-to-020).
 
@@ -949,6 +1001,7 @@ Subscribe to the repository's releases and security advisories on GitHub. Keep t
   ```
 
 - Share files uploaded since 0.1.2 are encrypted by Sendora (see [Encryption](Encryption)); files uploaded earlier, upload staging and branding images are **not**. Encrypt backup archives and the volume (disk or storage-class encryption) yourself.
+- Backups made before an upgrade to 0.3 are 0.2 databases and need `sendora-db upgrade-encryption` after a restore.
 - Store the database key **separately** from the backups. Store an external `JWT_SECRET` separately too.
 - **Test a restore** at least after every major change: start a separate instance from the backup with the key, sign in, open a share and download a file. An untested backup is a hope, not a backup.
 - Never expose the data directory, backups or raw database files through a web server.
@@ -984,7 +1037,7 @@ It **never** records passwords, codes, tokens, secret setting values, share name
 | Locked out by `admin_ip_allowlist` | Restart with `SENDORA_DISABLE_ADMIN_IP_ALLOWLIST=true`, fix the list, remove the variable. |
 | SMTP or provider secret leaked | Rotate it at the mail provider or identity provider, update the Secret or file, restart. Provider type, client ID and issuer cannot change while accounts are linked; the secret can. |
 | Share link leaked | Delete the share or change its password. Expiry and deletion cannot recall copies already downloaded. |
-| Database key leaked | The key cannot be changed in place. Assume the database, its backups and the encrypted share files are readable by whoever has the key **and** the files. Once share files were uploaded with 0.1.2 or later the key cannot be rotated: a database import into a new instance with a new key ([2.1](#21-the-database-key)) would leave those files unreadable. Restrict access to the data and its backups, rotate all other secrets, let shares expire or remove them, and consider a new instance with a new key where users upload their files again. |
+| Database key leaked | Assume the database, its backups and the encrypted share files are readable by whoever has the key **and** a copy of the data; copies already taken stay readable. The key file cannot be changed in place: move to a new key through a database import into a new instance ([2.1](#21-the-database-key)), then rotate the `data`, `index`, `secrets`, `audit-enc` and `files` keys in **Admin → Keys** ([6.15](#615-encryption-keys-and-rotation)) so that values and files are re-encrypted under keys the old key never wrapped. Restrict access to the data and its backups, rotate all other secrets, and let shares expire or remove them. |
 | External provider down, local login disabled | Start with `SENDORA_FORCE_LOCAL_LOGIN=true`, remove it afterwards. |
 | Object storage credentials leaked | Rotate them at the provider, enter the new secret in Admin → Storage (or update the Secret and restart). Changing only the credentials of the same bucket updates the stored location. Files stay encrypted. |
 | Platform administrator locked out (multi-tenant) | Another administrator resets the authenticator in the console; otherwise stop the server and run `sendora-db platform-admin-reset -data-dir /data -key-file <master key> -user <name> -mfa` (and/or `-password`). |
@@ -999,10 +1052,10 @@ Report vulnerabilities in Sendora itself privately through GitHub's **Security �
 Plan your deployment around these; they are documented trade-offs, not hidden bugs.
 
 - **No independent review.** Sendora has not been audited or penetration tested.
-- **Single instance.** SQLite, exactly one process per data directory (also in multi-tenant mode). No high availability or multiple replicas. Share files can be in an object store since 0.2.0; the database stays on the volume.
+- **Single instance** (single and multi flavours). SQLite, exactly one process per data directory. No high availability or multiple replicas. Share files can be in an object store; the database stays on the volume. The Cluster flavour (several replicas, PostgreSQL) is a **preview** and cannot be reached by upgrading a SQLite installation.
 - **Multi-tenant isolation** is between tenants and from the console, not from the host operator, who holds the master key.
-- **Share files are encrypted at rest** (since 0.1.2, new uploads only; see [Encryption](Encryption)). Not covered: files uploaded before 0.1.2, upload staging (`.part` files until an upload is completed), temporary download snapshots, branding images, old plaintext backups and some volume metadata. Keep using volume and backup encryption. Sendora is not zero-knowledge: the running server holds the key and sees the plaintext.
-- **Key loss is final**, and there is no in-place key rotation.
+- **Share files are encrypted at rest** (see [Encryption](Encryption)); since 0.3.0 sensitive database columns are also encrypted per row. Not covered: files uploaded before 0.1.2, upload staging (`.part` files until an upload is completed), temporary download snapshots, branding images, old plaintext backups and some volume metadata. Keep using volume and backup encryption. Sendora is not zero-knowledge: the running server holds the key and sees the plaintext.
+- **Key loss is final.** The data keys rotate online, but the database key file itself has no in-place rotation.
 - **Account lockout can be triggered by anyone** who knows a username (15 minutes, password sign-in only).
 - **Invite tokens are stored in plain text** in the (encrypted) database.
 - **Outgoing OpenID Connect requests** refuse loopback, link-local and cloud-metadata targets (since 0.1.5), but private (RFC 1918) networks stay reachable on purpose; use egress controls.

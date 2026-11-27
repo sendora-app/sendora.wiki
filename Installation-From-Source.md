@@ -23,8 +23,8 @@ For container deployments you do not need any of this: see [Docker Deployment](D
 
 | Requirement | Version / detail |
 |---|---|
-| Go | **1.26 or newer**, as declared in `go.mod` (the Docker builder uses Go 1.26) |
-| Node.js and npm | **Node.js 22**, the Docker and CI build baseline; use the same version locally for consistency |
+| Go | **1.27.4 or newer**: `go.mod` declares `go 1.26.0` with `toolchain go1.27.4` (the release fixes GO-2026-6859), so with the default `GOTOOLCHAIN=auto` an older Go switches to that toolchain; the Docker builder uses Go 1.27.4 |
+| Node.js and npm | **Node.js 26**, the Docker and CI build baseline; use the same version locally for consistency |
 | C compiler and `pkg-config` | needed for CGO |
 | SQLCipher | **exactly 4.20.0**, development headers and library, findable through `pkg-config sqlcipher` ([details](#sqlcipher-4200)) |
 | CGO | `CGO_ENABLED=1` is required |
@@ -109,7 +109,7 @@ The SHA-256 check pins the exact source archive; do not skip it.
 
 ### Option C: build inside the Dockerfile's SQLCipher stage
 
-The `sqlcipher` stage of the Dockerfile is a complete Go 1.26 + SQLCipher 4.20.0 toolchain. CI runs its tests in it, and you can build with it too:
+The `sqlcipher` stage of the Dockerfile is a complete Go 1.27.4 + SQLCipher 4.20.0 toolchain. CI runs its tests in it, and you can build with it too:
 
 ```sh
 docker build --target sqlcipher -t sendora-sqlcipher .
@@ -146,8 +146,9 @@ go build -trimpath -o sendora .
 ln -sf sendora sendora-db          # optional: the offline tool is also "./sendora db"
 ```
 
-- Since 0.2.0 there is **one binary**: the offline tool is part of `sendora` and runs as `sendora db <command>`, or as `sendora-db <command>` when started through a link of that name (the image installs `/usr/local/bin/sendora-db` → `/sendora`). `sendora` and `sendora-db` in the repository root are git-ignored, as are `web/dist/` and `web/node_modules/`.
-- To embed a version number (shown in the footer to signed-in users and to administrators under Statistics; otherwise `dev`), add `-ldflags "-X main.version=0.2.0"`. The release image uses `-ldflags "-s -w -X main.version=${VERSION}"`.
+- There is **one binary**: the offline tool is part of `sendora` and runs as `sendora db <command>`, or as `sendora-db <command>` when started through a link of that name (the image installs `/usr/local/bin/sendora-db` → `/sendora`). `sendora` and `sendora-db` in the repository root are git-ignored, as are `web/dist/` and `web/node_modules/`.
+- To embed a version number (shown in the footer to signed-in users and to administrators under Statistics; otherwise `dev`), add `-ldflags "-X main.version=0.3.0"`. The release image uses `-ldflags "-s -w -X main.version=${VERSION} -X main.revision=${REVISION} -X main.sourceURL=${SOURCE_URL}"`.
+- Every page shows "Powered by Sendora" with a **Source code** link to the source of the running version (by default the release tag in `https://github.com/sendora-app/sendora`). A fork or modified build must point it at its own source with `-X main.sourceURL=...` or `SENDORA_SOURCE_URL` at run time, as the AGPL-3.0-or-later license requires ([configuration](https://github.com/sendora-app/sendora/blob/main/docs/configuration.md)).
 - Frontend changes require a new frontend build **and** recompiling the executable, because the files are embedded.
 - The Go executable is dynamically linked against SQLCipher; it is not a static binary.
 
@@ -155,7 +156,7 @@ ln -sf sendora sendora-db          # optional: the offline tool is also "./sendo
 
 ## Create the database key
 
-Sendora needs an external **32-byte key** that encrypts the database and the stored share files. Create it **once**, outside the repository and outside the data folder:
+Sendora needs an external **32-byte key** that encrypts the database (SQLCipher) and wraps the keys of the per-column encryption and of the stored share files ([Encryption](Encryption)). Create it **once**, outside the repository and outside the data folder:
 
 ```sh
 mkdir -p "$HOME/.config/sendora"
@@ -183,6 +184,8 @@ export SENDORA_DB_KEY_FILE="$HOME/.config/sendora/database.key"
 # New database only; keep first-run setup private.
 SENDORA_DB_INITIALIZE=true ./sendora
 ```
+
+This starts the default **single-tenant** flavour. `SENDORA_FLAVOUR=multi` selects multi-tenant mode ([Multi-tenant](Multi-Tenant)); the Cluster flavour needs PostgreSQL and Kubernetes ([Choosing a flavour](https://github.com/sendora-app/sendora/blob/main/docs/CHOOSING-A-FLAVOUR.md)). A new database gets its own control log and column-encryption keys at the first start, and both are verified at every start.
 
 1. The terminal shows a line `first-run setup code: XXXX-XXXX-XXXX (enter it on the setup page; it changes on every restart until setup is done)`.
 2. Open http://127.0.0.1:8080, enter that code and create the administrator account (local passwords must be 8–72 bytes).
@@ -259,7 +262,7 @@ More on the development workflow: [Development Setup](Development-Setup) and [Fr
 
 ## The offline tool sendora-db
 
-`sendora-db` ([`internal/dbcli`](https://github.com/sendora-app/sendora/blob/main/internal/dbcli/main.go), part of the `sendora` binary since 0.2.0: `sendora db <command>`, or `sendora-db <command>` through a link) performs explicit **offline** operations on a database file. It never replaces a live database, swaps files or restarts anything.
+`sendora-db` ([`internal/dbcli`](https://github.com/sendora-app/sendora/blob/main/internal/dbcli/main.go), part of the `sendora` binary: `sendora db <command>`, or `sendora-db <command>` through a link) performs explicit **offline** operations on a database file. It never replaces a live database, swaps files or restarts anything.
 
 - Build it with the same SQLCipher/CGO environment as the server (see above). The Docker image also contains it as `/usr/local/bin/sendora-db`, for use in an isolated one-off container ([Docker](Docker-Deployment#offline-maintenance-with-sendora-db), [Kubernetes](Kubernetes-Deployment#offline-maintenance-with-sendora-db)).
 - **Stop Sendora before using it** on application storage. Do not run it against a database that a running server uses.
@@ -268,7 +271,7 @@ More on the development workflow: [Development Setup](Development-Setup) and [Fr
 ### Usage
 
 ```text
-sendora-db keygen|migrate|backup|snapshot-plaintext|verify|verify-files|audit-verify|mfa-reset|storage-migrate|tenant-import|platform-admin-reset [flags]
+sendora-db keygen|shamir-split|shamir-combine|kek-generate|tenant-unlock|migrate|backup|upgrade-encryption|rotate-key|retire-key|files-reencrypt|snapshot-plaintext|verify|verify-files|audit-verify|mfa-reset|tenant-import|storage-migrate|platform-admin-reset|cluster-check [flags]
 ```
 
 | Flag | Meaning | Default |
@@ -278,14 +281,17 @@ sendora-db keygen|migrate|backup|snapshot-plaintext|verify|verify-files|audit-ve
 | `-key-file` | the external 32-byte key file | value of `SENDORA_DB_KEY_FILE` |
 | `-plaintext` | for `verify` only: the source is a legacy unencrypted database | `false` |
 | `-user` | for `mfa-reset`: the username | none |
-| `-data-dir` | for `verify-files`: the data directory that holds `shares/` | directory of `-source` |
+| `-data-dir` | the data directory that holds `shares/` (`verify-files`, `upgrade-encryption`, `rotate-key`, `retire-key`, `files-reencrypt`, `storage-migrate`); the installation's `DATA_DIR` for `tenant-import`, `platform-admin-reset` and `upgrade-encryption -platform` | directory of `-source` |
 | `-json` | for `verify-files` (JSON Lines) and `audit-verify` (one JSON object) | `false` |
 | `-names` | for `verify-files`: also print share and file names (sensitive) | `false` |
 | `-all` | for `verify-files`: list every row, not only problems | `false` |
 | `-progress` | for `verify-files`: progress on stderr | only when stderr is a terminal |
 | `-dry-run` | for `storage-migrate`: only print the target and the number of files | `false` |
 | `-tenant` | multi-tenant: operate on this tenant's database; the key is derived from `-key-file` (the master key) | none |
-| `-legacy-root` | multi-tenant: the tenant was imported from a single-tenant installation, its files and audit chain use the old key (`verify-files`, `audit-verify`; with `-source-key-file` for a tenant copied with `-from`) | `false` |
+| `-legacy-root` | multi-tenant: the tenant was imported from a single-tenant installation, its files and audit chain use the old key (with `-source-key-file` for a tenant copied with `-from`) | `false` |
+| `-platform` | for `upgrade-encryption`: convert the platform database of the multi-tenant installation in `-data-dir` | `false` |
+| `-purpose` | for `rotate-key` and `retire-key`: `data`, `files`, `index`, `secrets` or `audit-enc` | none (`files` for `files-reencrypt`) |
+| `-version` | for `retire-key`: the decrypt-only key version to retire | none |
 | `-slug`, `-name` | for `tenant-import`: subdomain and display name of the new tenant | none, the subdomain |
 | `-source-key-file` | for `tenant-import`: key of the single-tenant database when it differs from `-key-file` | none |
 | `-from` | for `tenant-import`: copy the single-tenant `DATA_DIR` at this path (another host; only read) | none |
@@ -293,7 +299,7 @@ sendora-db keygen|migrate|backup|snapshot-plaintext|verify|verify-files|audit-ve
 | `-abort` | for `tenant-import`: undo an unfinished conversion | `false` |
 | `-mfa`, `-password` | for `platform-admin-reset`: remove the authenticator, set a temporary password | `false` |
 
-Flags come after the command. Positional arguments are rejected (`unexpected arguments`). On error the tool prints the message to standard error and exits with status 1.
+`shamir-split`, `shamir-combine`, `kek-generate`, `tenant-unlock` and `cluster-check` have their own flags (see the commands below). Flags come after the command. Positional arguments are rejected (`unexpected arguments`). On error the tool prints the message to standard error and exits with status 1.
 
 The key file is checked exactly as by the server: a regular file without group-write or world permissions, owned by root or by the user running the tool, 32 bytes. A key mounted `root:10001` with mode 0440 for the container is therefore only readable as root or UID 10001 (use `sudo` on the host).
 
@@ -304,14 +310,21 @@ The key file is checked exactly as by the server: a regular file without group-w
 | `keygen` | `-key-file` | Creates a new 32-byte random key file (mode 0600). Refuses to overwrite an existing file. Use a path outside the data volume and the source tree. | `Key created. Keep a separate protected recovery copy; losing the key makes the database unrecoverable.` |
 | `backup` | `-source`, `-destination`, key | Checks the encrypted source (cipher and SQLite integrity), writes a consistent **encrypted** copy with the **same key** (`sqlcipher_export`) and verifies that schema and contents match and that the copy is encrypted. | `Encrypted backup verified. Preserve the external key separately.` |
 | `verify` | `-source`, key (or `-plaintext`) | Runs cipher integrity (encrypted only), SQLite integrity and foreign-key checks, then prints row counts as JSON. | e.g. `{"files":12,"shares":4,"upload_sessions":0,"users":3}` |
+| `upgrade-encryption` | `-source`, key, optional `-data-dir`, `-tenant`, `-legacy-root`; or `-platform -data-dir` | Converts a **0.2 database** to per-column encryption in place: first writes a verified safety copy `<database>.pre-column-encryption-<timestamp>`, then creates the control log and keys and encrypts the plaintext values. With `-platform`: the platform database of a multi-tenant installation. A failed conversion leaves the database unchanged. | the number of values encrypted and the path of the safety copy |
+| `rotate-key` | `-source`, `-data-dir`, key, `-purpose` | Creates the next version of a key and runs the re-encryption to completion (safety copy first). Offline counterpart of Admin → Keys. The `audit-mac` key cannot be rotated. | progress and a summary |
+| `retire-key` | `-source`, `-data-dir`, key, `-purpose`, `-version` | Retires a decrypt-only key version that nothing uses any more. | a summary |
+| `files-reencrypt` | `-source`, `-data-dir`, key | Rewrites stored files that are not under the active `files` key, including files written by 0.2. Back up the data directory first. | progress and a summary |
+| `shamir-split` | `-key-file`, optional `-threshold` (3), `-shares` (5) | Prints Shamir shares of a 32-byte key file for offline custody. | the shares |
+| `shamir-combine` | `-destination`, `-shares a,b,c` | Rebuilds a key file from enough shares. | |
+| `kek-generate`, `tenant-unlock`, `cluster-check` | | Cluster flavour only: generate a tenant-managed key, present it to the controllers after a restart, and test a CloudNativePG cluster against the prerequisites. See [ENCRYPTION.md](https://github.com/sendora-app/sendora/blob/main/docs/ENCRYPTION.md#offline-commands) and the [Cluster quickstart](https://github.com/sendora-app/sendora/blob/main/docs/cluster/QUICKSTART.md). | |
 | `snapshot-plaintext` | `-source`, `-destination` | Makes a verified standalone copy of a **legacy plaintext** database (integrity check, content digest before and after). No key needed. Used as rollback point before migration. | `Verified standalone plaintext rollback snapshot created; protect it as sensitive data.` |
 | `migrate` | `-source`, `-destination`, key | Exports a **plaintext** database into a new **encrypted** database with the key, verifying schema and content equivalence, integrity and encryption. The source is unchanged. | `Encrypted export verified. Source unchanged; no replacement or restart performed.` |
-| `verify-files` | `-source`, key | Checks every stored share file against its database row: header, size, file ID, every chunk tag and the SHA-256; lists files on disk without a row. Reads only. Statuses: `ok`, `plain-legacy`, `bad-header`, `size-mismatch`, `id-mismatch`, `tag-fail@chunkN`, `sha-mismatch`, `missing`. Exit status 1 on any problem or orphan. | only problems and a summary line (row IDs and path hashes, no names unless `-names`) |
+| `verify-files` | `-source`, key | Checks every stored share file against its database row: header, size, file ID, every chunk tag and the SHA-256; lists files on disk without a row. Reads only. Statuses: `ok`, `plain-legacy`, `legacy-key` (written by 0.2, waiting for `files-reencrypt`), `bad-header`, `size-mismatch`, `id-mismatch`, `tag-fail@chunkN`, `sha-mismatch`, `missing`. Exit status 1 on any problem or orphan. | only problems and a summary line (row IDs and path hashes, no names unless `-names`) |
 | `audit-verify` | `-source`, key | Verifies the whole tamper-evident audit chain offline. Exit status 1 on a break. | `Audit chain verified: N records, last seq N, checkpoint seq N.` or `Audit chain BROKEN at seq N (reason).` |
 | `mfa-reset` | `-source`, `-user`, key | For the named (non-guest) user, case-insensitive: removes all TOTP authenticators, recovery codes and passkeys/security keys, signs out all sessions (refresh tokens), and clears login failures and lockout. Writes to the database. Not audited. | `All multi-factor factors and sessions of the user were removed. Stop the application before running this offline step.` |
-| `storage-migrate` | `-source`, key, optional `-data-dir`, `-dry-run` | Copies every file that is not in the configured storage location to it, verifies each copy completely, switches the record and deletes the source (0.2.0). The target is the storage configuration in the database, overridden by the `SENDORA_STORAGE_*` variables. Audited (actor `sendora-db`). See [Storage backends](Storage-Backends#migration). | progress and a summary; exit status 1 when a file failed |
-| `tenant-import` | `-data-dir`, `-key-file`, `-slug`, optional `-name`, `-source-key-file`, `-from`, `-custom-domain`, `-abort` | Converts a single-tenant data directory into a tenant of a multi-tenant installation, or copies one from another host with `-from` (0.2.0). Verified, resumable, abortable, audited. See [Multi-tenant](Multi-Tenant#tenant-import). | the steps and the new tenant ID |
-| `platform-admin-reset` | `-data-dir`, `-key-file`, `-user`, `-mfa` and/or `-password` | Multi-tenant: removes a platform administrator's authenticator and/or sets a temporary password (printed once), unlocks the account and ends its sessions (0.2.0). Audited as `platform_admin_offline_reset`. | the temporary password, when requested |
+| `storage-migrate` | `-source`, key, optional `-data-dir`, `-dry-run` | Copies every file that is not in the configured storage location to it, verifies each copy completely, switches the record and deletes the source. The target is the storage configuration in the database, overridden by the `SENDORA_STORAGE_*` variables. Audited (actor `sendora-db`). See [Storage backends](Storage-Backends#migration). | progress and a summary; exit status 1 when a file failed |
+| `tenant-import` | `-data-dir`, `-key-file`, `-slug`, optional `-name`, `-source-key-file`, `-from`, `-custom-domain`, `-abort` | Converts a single-tenant data directory into a tenant of a multi-tenant installation, or copies one from another host with `-from`. Verified, resumable, abortable, audited. See [Multi-tenant](Multi-Tenant#tenant-import). | the steps and the new tenant ID |
+| `platform-admin-reset` | `-data-dir`, `-key-file`, `-user`, `-mfa` and/or `-password` | Multi-tenant: removes a platform administrator's authenticator and/or sets a temporary password (printed once), unlocks the account and ends its sessions. Audited as `platform_admin_offline_reset`. | the temporary password, when requested |
 
 Other error messages: `source is required`, `destination is required`, `user is required`, `key-file is required; use a path outside the data volume and source tree`, `unknown command`, plus the key file errors listed under [Troubleshooting](#troubleshooting).
 
@@ -339,6 +352,17 @@ sendora-db mfa-reset -source /srv/sendora/data/sendora.db \
 ```
 
 Administrators can request an MFA reset for other users in the web interface (Users → reset MFA; the user confirms through an emailed link); the tool is for when that is impossible, for example without a verified address.
+
+Convert a 0.2 database and its stored files after a full backup (Sendora stopped; [upgrade notes](https://github.com/sendora-app/sendora/blob/main/docs/CHOOSING-A-FLAVOUR.md#upgrading-from-02-to-03)):
+
+```sh
+sendora-db upgrade-encryption -source /srv/sendora/data/sendora.db \
+  -data-dir /srv/sendora/data -key-file /run/secrets/sendora/database.key
+sendora-db files-reencrypt -source /srv/sendora/data/sendora.db \
+  -data-dir /srv/sendora/data -key-file /run/secrets/sendora/database.key
+```
+
+For multi-tenant, first `upgrade-encryption -platform -data-dir <DATA_DIR>`, then per tenant both commands with `-source <DATA_DIR>/tenants/<id>/sendora.db -data-dir <DATA_DIR>/tenants/<id> -tenant <id>`, all with the master key.
 
 Check stored files and the audit log of a stopped instance:
 
@@ -412,7 +436,7 @@ node --test web/src/*.test.mjs
 
 ### What the tests cover
 
-**Go tests**: authentication and permissions, resumable uploads, share lifecycle, editing and download limits, share password policy, preview headers and Range handling, open upload links (including concurrency), the tamper-evident audit log (chain, tampering, retention, exports, forwarding), the route access matrix, step-up, sessions, password screening and rotation, GDPR export and erasure, external-only login protections, invitations, settings, branding and themes, database backups, imports and migrations, email flows, localisation and queue behaviour, security regressions, simulated Entra/OIDC checks, MFA, upload tampering, file format v2 and its test vectors, ZIP digests and bounded snapshot behaviour.
+**Go tests**: authentication and permissions, resumable uploads, share lifecycle, editing and download limits, share password policy, preview headers and Range handling, open upload links (including concurrency), the tamper-evident audit log (chain, tampering, retention, exports, forwarding), the route access matrix, step-up, sessions, password screening and rotation, GDPR export and erasure, external-only login protections, invitations, settings, branding and themes, database backups, imports and migrations, email flows, localisation and queue behaviour, security regressions, simulated Entra/OIDC checks, MFA, upload tampering, file format v2 and its test vectors, ZIP digests and bounded snapshot behaviour, column encryption, blind indexes and key rotation, flavour selection, and a conformance suite that runs the same repository contract tests against the database adapters.
 
 **JavaScript tests** (`web/src/*.test.mjs`): SHA-256 vectors and cancellation, verified-download behaviour with browser API mocks, exact GB conversion and display (quota), the share password policy helper, the built-in QR encoder (structure, Reed–Solomon checks and capacity), plus database import, i18n and UI language, idle logout, MFA, theme bundles and upload selection helpers. The QR encoder was additionally decoded with Apple's Vision framework during development; that check is not part of the automated suite.
 
@@ -439,6 +463,7 @@ These are automated implementation checks, not a penetration test or a complete 
 | `database missing; explicit initialization required` | New data directory (or a different working directory than before). For a new installation start once with `SENDORA_DB_INITIALIZE=true`. |
 | `database cannot be read with supplied key` | Wrong key for this database |
 | `plaintext database requires offline SQLCipher migration` | See [Migrating a plaintext database](#migrating-a-plaintext-database-to-sqlcipher) |
+| `the database holds plaintext in columns that must be encrypted ...; run: sendora-db upgrade-encryption` | A 0.2 database: convert it with `sendora-db upgrade-encryption` ([example](#examples)) |
 | `JWT_SECRET must be at least 32 characters` / `JWT_SECRET is too predictable` | Unset `JWT_SECRET` (a secret is then generated) or use a long random value (`openssl rand -hex 32`) |
 | Setup page asks for a code | The `first-run setup code` line in the server output |
 | Sign-in fails with Vite | `APP_URL` does not match `http://localhost:5173` |

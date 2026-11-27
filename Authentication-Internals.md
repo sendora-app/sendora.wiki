@@ -2,7 +2,9 @@ How sign-in, second factors, external providers and sessions work inside the ser
 
 See also: [Request flow](Request-Flow#auth-middleware) · [Architecture](Architecture#sessions-short-lived-access-tokens-rotating-refresh-tokens) · user docs in [Accounts and authentication](Accounts-and-Authentication)
 
-All code below is in `internal/app/` unless stated otherwise.
+All code below is in `internal/app/` unless stated otherwise. The SQL behind it lives in the repository adapters (`internal/adapters/sqlite`, `internal/adapters/postgres`, for example `sessions.go` and `users.go`), reached through `s.St.Repos()`.
+
+**Cluster flavour.** Several web replicas serve one tenant, so state that a single process kept in memory is shared through PostgreSQL there: sign-in budgets, address-ban strikes, login lockouts (the `loginLocks` stripe also takes a cluster-wide lock), `mfa_token` single use, step-up confirmations and spent WebAuthn ceremonies (`internal/app/cluster.go`). When the shared state is unavailable, single-use checks refuse (fail closed) and the user starts again.
 
 ## Overview
 
@@ -23,9 +25,9 @@ POST /api/auth/login ──► password ok? ──no──► 401 "invalid crede
 | Rule | Code |
 |---|---|
 | New usernames: 1–64 ASCII letters, digits, `.`, `_`, `-` (`msgInvalidUsername`) | `names.go` → `validUsername`; used by `setup`, `register`, `createUser` |
-| Unique regardless of letter case (index `users_username_nocase`); skipped with a warning when the DB already has case-only duplicates | `internal/store/username_case.go` → `migrateUsernameCase` |
-| Login matches case-insensitively, exact case preferred (`ORDER BY username=? DESC`) | `auth.go` → `login` |
-| Login also accepts an email address if exactly one non-guest account has it | `login` |
+| Unique regardless of letter case: the user name is sealed and its blind index `users.username_bi` (NFKC, full case folding, HMAC-SHA256 under the tenant's `index` key) has a UNIQUE index | `internal/adapters/sqlite/migrate_lookup.go` → `MigrateLookupIndexes` |
+| Login looks the account up by the blind index of the typed name, so matching is case-insensitive | `auth.go` → `login`, `FindLocalByUsername` (`internal/adapters/sqlite/users.go`) |
+| Login also accepts an email address if exactly one non-guest account has it (blind index `email_bi`) | `login`, `FindLocalByUniqueEmail` |
 | Guests (`is_guest=1`) can never log in with a password | `login` (`is_guest=0` in queries) |
 | Accounts created by a sign-in provider get a name derived from the provider (see below); `validUsername` is not applied there | `providers.go` → `resolveExternalUser` |
 
@@ -33,17 +35,17 @@ POST /api/auth/login ──► password ok? ──no──► 401 "invalid crede
 
 `server.go` → `New`: when the `users` table is empty, `setupCode` is `SENDORA_SETUP_CODE` (upper-cased; at least 16 characters, at least 6 distinct, not a repeated or sequential run — otherwise ignored with a log line, `validSetupCode` in `tokens.go`) or a fresh `newSetupCode()` (12 characters from an alphabet without look-alikes, shown as `XXXX-XXXX-XXXX`), printed to the log. A generated code changes on every restart until setup is done.
 
-`auth.go` → `setup`: refuses when any user exists, validates username, compares the code with `subtle.ConstantTimeCompare`, checks the account password policy, then inserts the first (admin) user with `INSERT ... WHERE NOT EXISTS (SELECT 1 FROM users)` so two parallel setups cannot both win. Failed attempts count towards the address ban and are limited across all addresses (10 per minute).
+`auth.go` → `setup`: refuses when any user exists, validates username, compares the code with `subtle.ConstantTimeCompare`, checks the account password policy, then inserts the first (admin) user with `INSERT ... WHERE NOT EXISTS (SELECT 1 FROM users)` (`internal/adapters/sqlite/users.go`) so two parallel setups cannot both win. Failed attempts count towards the address ban and are limited across all addresses (10 per minute).
 
 ## Local login and lockout
 
 `auth.go` → `login` (only when local login is enabled: `requireLocalLogin` in `local_login.go`):
 
 1. Look up the account. Unknown account or no local password: compare against `dummyHash` (equal timing), log `login_failed` without the typed name, `rejectLogin` (300 ms delay, 401).
-2. Take `lockStripe(&s.loginLocks, userID)` and **reload** the user (aliases share one counter).
+2. Take the stripe lock `s.stripe(&s.loginLocks, userID)` and **reload** the user (aliases share one counter).
 3. Locked (`login_locked_until > now`) → dummy compare, 401.
-4. bcrypt compare (the `QueryRow` connection is already released). A hash made with a cost below 12 is upgraded after a successful check (`rehashPassword`, `tokens.go`).
-5. Update `login_failures`/`login_locked_until` with an optimistic condition on `password_hash`, `email`, `must_change_password` (a concurrent credential change makes the update miss → 401).
+4. bcrypt compare (the database connection is already released). A hash made with a cost below 12 is upgraded after a successful check (`rehashPassword`, `tokens.go`).
+5. Update `login_failures`/`login_locked_until` (`RecordLoginAttempt`) with an optimistic condition on `password_hash`, `email`, `must_change_password` (a concurrent credential change makes the update miss → 401).
 
 | Constant | Value | Where |
 |---|---|---|
@@ -98,7 +100,7 @@ Policy (`mfa.go`, header comment):
 
 ### mfa_token
 
-`mfaToken`: JWT HS256 `{sub, purpose:"mfa", jti, credential, exp: +5 min}`. `parseMFAToken` checks signature, purpose, expiry and that `jti` is not in `mfaUsed` (in-memory `mfaTracker`). After a successful factor, `mfaUsed.mark(jti, exp)` makes the token single use. The `credential` claim is compared with the reloaded user, so a password change during the 5 minutes kills the token.
+`mfaToken`: JWT HS256 `{sub, purpose:"mfa", jti, credential, exp: +5 min}`. `parseMFAToken` checks signature, purpose, expiry and that `jti` is not in `mfaUsed` (in-memory `mfaTracker`). After a successful factor, `spendMFAToken` makes the token single use (`mfaUsed.mark`; in the Cluster flavour also a spend shared by every replica, `cluster.go`). The `credential` claim is compared with the reloaded user, so a password change during the 5 minutes kills the token.
 
 ### TOTP
 
@@ -113,7 +115,7 @@ Policy (`mfa.go`, header comment):
 HTTP wiring in `mfa_webauthn.go`, verification in [`internal/webauthnlite`](https://github.com/sendora-app/sendora/blob/main/internal/webauthnlite/verify.go):
 
 * RP ID and origin come from `APP_URL` / `application_url` via `webauthnlite.RPFromAppURL` (https with a DNS name, or http on localhost).
-* Challenges live in memory (`waCeremonies`): single use, 5 min, max 4096 entries. Login challenges are keyed by the mfa_token `jti`.
+* Ceremonies are sealed tokens (`wa_ceremony.go`): `.../begin` returns a `challenge_id` that carries kind, user, binding (the mfa_token `jti` for a login), expiry (5 min) and the challenge, encrypted with AES-256-GCM under an HKDF subkey of the server secret (`webauthn-ceremony`). The server keeps no pending ceremonies, so a ceremony begun on one replica finishes on any other. `.../finish` must send the `challenge_id` back; it is spent once (`waCeremonies` keeps spent IDs, at most 4096; the Cluster flavour shares the spend).
 * `VerifyAssertion` checks client data type, challenge, origin, RP ID hash, user-presence flag, signature, and returns `ErrCounterRegression` when the signature counter did not increase (treated as failure).
 * Registration accepts attestation `none` and `packed` without trust-chain evaluation; max 10 keys per user (`waMaxCredentials`).
 
@@ -174,7 +176,7 @@ Logout (`logout`) puts the access token hash into `revoked_access_tokens` until 
 
 ### Issue
 
-`issueSessionSince(w, r, u, start)`: random 32-byte token; its SHA-256 goes into `refresh_tokens(hash, user_id, expires_at = start+30d, issued_at = now, session_started = start, session_id, user_agent, ip, auth_method)` (the IP only while `audit_log_ip` is on). A new browser and network sends a `new_signin` notification (`noteSignIn`, `notify_security.go`; only keyed hashes in `user_signin_seen`); `last_login_at` is updated. The `INSERT ... SELECT ... FROM users WHERE id=? AND password_hash=? AND email=? AND must_change_password=?` fails if credentials changed meanwhile (→ "session changed; log in again"). Cookie: `refresh`, path `/api/auth`, HttpOnly, `SameSite=Lax`, `Secure` when HTTPS or the app URL is https.
+`issueSessionSince(w, r, u, start)`: random 32-byte token; its SHA-256 goes into `refresh_tokens(hash, user_id, expires_at = start+30d, issued_at = now, session_started = start, session_id, user_agent, ip, auth_method)` (the IP only while `audit_log_ip` is on; user agent and IP are sealed). A new browser and network sends a `new_signin` notification (`noteSignIn`, `notify_security.go`; only keyed hashes in `user_signin_seen`); `last_login_at` is updated. The `INSERT ... SELECT ... FROM users WHERE id=? AND password_hash=? AND email=? AND must_change_password=? AND disabled_at IS NULL` (`internal/adapters/sqlite/sessions.go`) fails if credentials changed meanwhile (→ "session changed; log in again"). Cookie: `refresh`, path `/api/auth`, HttpOnly, `SameSite=Lax`, `Secure` when HTTPS or the app URL is https.
 
 `sessionStartOf(r)` keeps the original start when a profile or MFA change re-issues the session, so neither the 30-day cap nor `auth_time` restart.
 
@@ -214,7 +216,7 @@ Spent rows expire with the session and are removed by `maintain`.
 
 ## Step-up re-authentication
 
-`stepup.go`. Routes wrapped in `s.stepUp`, or calling `requireStepUp` themselves (deleting or erasing users, role changes, sign-in providers, backup download/delete, import apply, MFA reset requests) and security-setting changes in `putSettings` (`guardSettingsUpdate`) need a sign-in or confirmation not older than `admin_stepup_minutes` (1–60, default 5). Otherwise the server answers 401 `{code:"stepup_required", methods}` and the SPA (`api.js` → `setStepUpHandler`) shows `StepUpDialog.vue`, which posts to `POST /api/auth/step-up` (TOTP code or password) or `/api/auth/step-up/webauthn/begin` + passkey, then retries the request once. Administrators with a factor must use it; without one, the password; provider-only administrators without a factor sign in at the provider again. A confirmation lives in memory for that session only. Wrong attempts count as failed sign-ins.
+`stepup.go`. Routes wrapped in `s.stepUp`, or calling `requireStepUp` themselves (deleting or erasing users, role changes, sign-in providers, backup download/delete, import apply, MFA reset requests) and security-setting changes in `putSettings` (`guardSettingsUpdate`) need a sign-in or confirmation not older than `admin_stepup_minutes` (1–60, default 5). Otherwise the server answers 401 `{code:"stepup_required", methods}` and the SPA (`api.js` → `setStepUpHandler`) shows `StepUpDialog.vue`, which posts to `POST /api/auth/step-up` (TOTP code or password) or `/api/auth/step-up/webauthn/begin` + passkey, then retries the request once. Administrators with a factor must use it; without one, the password; provider-only administrators without a factor sign in at the provider again. A confirmation is remembered in memory for that session only (in the Cluster flavour also shared between replicas, `sharedStepUpAt`), never in a token. Wrong attempts count as failed sign-ins.
 
 ## Disabled, erased and auditor accounts
 
@@ -238,4 +240,4 @@ Spent rows expire with the session and are removed by `maintain`.
 | Password past its maximum age | `must_change_password=1`, delete refresh tokens, 401 | `expiredPasswordBlocked` |
 | MFA factor change/reset | epoch bump + delete refresh tokens | `mfaFactorsChanged`, `mfaResetConfirm` |
 | Account disabled / admin sign-out / session revoked | refresh tokens deleted; access tokens refused via `sid` | `disableUser`, `adminRevokeSessions`, `sessions.go` |
-| Database import | all sessions, resets, verifications, revocations, bans, MFA reset requests and the stored JWT secret are cleared | `internal/store/import.go` → `clearImportedSecrets` |
+| Database import | all sessions, resets, verifications, revocations, bans, MFA reset requests and the stored JWT secret are cleared | `internal/store/import.go` → `clearImportedSecrets` (`sqlite.ClearImportedSecrets`) |

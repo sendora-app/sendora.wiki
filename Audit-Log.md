@@ -1,4 +1,4 @@
-Since 0.1.5 Sendora keeps an **always-on, tamper-evident audit log**. It replaces the optional, best-effort 24-hour activity log of earlier versions. This page is for administrators, auditors and whoever runs the log collector. The complete list of actions is in the repository: [`docs/compliance/AUDIT-EVENTS.md`](https://github.com/sendora-app/sendora/blob/main/docs/compliance/AUDIT-EVENTS.md).
+Since 0.1.5 Sendora keeps an **always-on, tamper-evident audit log**. It replaces the optional, best-effort 24-hour activity log of earlier versions. This page is for administrators, auditors and whoever runs the log collector. The complete list of actions is in the repository: [`docs/compliance/AUDIT-EVENTS.md`](https://github.com/sendora-app/sendora/blob/main/docs/compliance/AUDIT-EVENTS.md). In the multi-tenant flavours every tenant has its own audit log, and the platform console keeps a separate platform audit log ([Multi-tenant](Multi-Tenant)).
 
 **Contents**
 
@@ -9,6 +9,7 @@ Since 0.1.5 Sendora keeps an **always-on, tamper-evident audit log**. It replace
 - [Retention and IP addresses](#retention-and-ip-addresses)
 - [Forwarding off the host](#forwarding-off-the-host)
 - [Readiness and metrics](#readiness-and-metrics)
+- [Upgrading from 0.2](#upgrading-from-02)
 - [Upgrading from the activity log](#upgrading-from-the-activity-log)
 
 ## What is recorded
@@ -18,12 +19,15 @@ Every record has a sequence number (`seq`), a UTC timestamp, a category (`auth`,
 - **Sign-in and sessions:** sign-ins, failures, lockouts, second-step events, sign-outs, idle and absolute session ends, refresh-token reuse.
 - **Accounts:** created, changed, disabled/enabled, erased, role changes, password changes and resets (`password_changed`, `password_reset`), password expiry, MFA enrolment and reset requests, personal-data exports, terms acceptance.
 - **Administration:** settings changes (with old and new value for audit settings; secret values are never written), sign-in providers, backups (including `backup_downloaded`, recorded before the file is served), database import, IP bans.
-- **Critical administrator actions** (users and roles, settings, login providers, backups, database import, MFA reset, password reset) first write an **`attempted`** record. If that record cannot be stored, the action is **refused with 503** and not performed.
+- **Keys** (category `security`): `key_rotation_requested`, `key_retire_requested`, `files_reencrypt_requested`, `key_job_started`, `key_rotation_completed` / `key_rotation_failed`, `key_retired` / `key_retire_failed`, and in the Cluster flavour the tenant-key events (`kek_upload_requested`, `kek_switched`, `kek_replaced`, `kek_released`, `kek_unlocked`, `kek_unlock_failed` and their failures). A rotation forced by a platform administrator is recorded in both the platform and the tenant log, with the written reason. Key material is never logged.
+- **Critical administrator actions** (users and roles, settings, login providers, backups, database import, MFA reset, password reset, key operations) first write an **`attempted`** record. If that record cannot be stored, the action is **refused with 503** and not performed.
 - **Every other mutating request** is recorded by a middleware as `METHOD /route/pattern` (the `api_mutation` rule), and a signed-in, verified user who is refused gets an `access_denied` record. Requests without a valid token are not recorded, so the log cannot be flooded from the internet.
 - **Shares** are named only by number: **`share#N`**, never by name, link ID or file name. Downloads (`download_started`, at most once per share every 5 minutes), share changes and integrity failures (`file_decrypt_failed`) are recorded.
 - **System:** start and orderly stop (`system_stop`), automatic backups and pruning, clean-up of expired share files, automatic account removal, purge failures (`audit_purge_failed`).
 
 Never recorded: passwords, tokens, secrets, secret setting values, share names, link IDs, file names, file contents. Read access in general is not recorded (exceptions: reading the audit log, exports, backup downloads, public downloads and previews). The `sendora-db` tool writes no records.
+
+The actor name, target and detail of every record are encrypted per row under the tenant's `audit-enc` key; role, action, category, outcome and timestamp stay in plaintext ([Encryption](Encryption)). The interface and export show the opened values.
 
 Records are written **synchronously**. A failed write is retried once, reported on standard error and counted (`sendora_audit_write_failures_total`).
 
@@ -38,7 +42,7 @@ Auditors are assigned under Admin → Users; the role excludes the administrator
 
 ## Searching and exporting
 
-**Search works on words.** Spaces, underscores, dashes and `*` separate words, and each word may occur anywhere in the action, user, target, detail or category: `create_user`, `user create` and `create` all find `user_created`. Further filters: action, user, category, outcome and a time range (dates follow your time zone). Totals are capped at 10,000 (`total_capped`).
+**Search works on words** (it runs in the application on the opened records, because the text fields are encrypted). Spaces, underscores, dashes and `*` separate words, and each word may occur anywhere in the action, user, target, detail or category: `create_user`, `user create` and `create` all find `user_created`. Further filters: action, user, category, outcome and a time range (dates follow your time zone). Totals are capped at 10,000 (`total_capped`).
 
 **Export** as **CSV** or **JSON Lines**, with the current filters. Both formats contain every field including `seq`, `ip`, `prev_hash` and `hash` (the first CSV column is `seq`), so an export can be checked against the chain.
 
@@ -46,7 +50,7 @@ Auditors are assigned under Admin → Users; the role excludes the administrator
 
 ## Tamper evidence and verification
 
-Every record is chained to the previous one: `hash = HMAC-SHA256(audit key, record including seq and prev_hash)`, with the audit key derived (HKDF) from the database key. Editing, deleting, inserting or reordering a record is detected **at a definite sequence number**.
+Every record is chained to the previous one: `hash = HMAC-SHA256(audit key, record including seq and prev_hash)`, computed over the plaintext. The audit key is the tenant's own random **`audit-mac`** key in its keyring (stored only wrapped, fixed at version 1 and never rotated, because the whole chain is authenticated under it). For a tenant with its own key (Cluster) the operator therefore cannot forge audit MACs. Editing, deleting, inserting or reordering a record is detected **at a definite sequence number**.
 
 - **Chain status** in the interface and at `GET /api/audit/status`. It is verified incrementally; a full check runs in the background at every start.
 - **Offline check** with the `sendora-db` tool (in the image at `/usr/local/bin/sendora-db`), against a stopped instance's database or a copy of it:
@@ -58,10 +62,10 @@ Every record is chained to the previous one: `hash = HMAC-SHA256(audit key, reco
     [-json]
   ```
 
-  It exits non-zero on a break.
-- Importing a database keeps this instance's audit log instead of replacing it with the one in the backup.
+  It exits non-zero on a break. For a tenant of a multi-tenant installation add `-tenant <id>` and use the master key (and `-legacy-root` for a tenant imported from a single-tenant installation that still uses that installation's key).
+- Importing a database keeps this instance's audit log instead of replacing it with the one in the backup. Copying a database under another key carries the `audit-mac` and `audit-enc` keys over, so the chain stays verifiable.
 
-What it does **not** do: someone who holds the database key and can write the file can rebuild a consistent chain. Against that, forward the log off the host (below) and compare the receiver's copy and the chain-head heartbeat with the local log.
+What it does **not** do: someone who holds the keys (in the SQLite flavours the key file) and can write the database can rebuild a consistent chain. Against that, forward the log off the host (below) and compare the receiver's copy and the chain-head heartbeat with the local log.
 
 ## Retention and IP addresses
 
@@ -84,7 +88,7 @@ A copy outside the host survives an attacker who controls the server. Up to thre
 
 **Heartbeat.** At start, every five minutes and at an orderly stop, each destination gets `{"sendora_audit_chain_head":{"last_seq":…,"hash":"…","ts":"…","reason":"start|periodic|stop"}}`. It is not part of the chain. A head that moves backwards, or records missing below it, means the local log was changed or truncated.
 
-**Delivery never blocks Sendora.** Each destination has an in-memory queue of 10,000 records with retries (1 second up to 5 minutes); a full queue drops and counts records. Delivery is at least once: deduplicate on `seq`. The status endpoint reports per destination `last_success`, `last_error` (an error class, never an address or secret), `queued`, `dropped`, `failed` and `delivered`. Link-local destinations (including cloud metadata services) are refused.
+**Delivery never blocks Sendora.** Each destination has an in-memory queue of 10,000 records with retries (1 second up to 5 minutes); a full queue drops and counts records. Delivery is at least once: deduplicate on `seq`. The status endpoint reports per destination `last_success`, `last_error` (an error class, never an address or secret), `queued`, `dropped`, `failed` and `delivered`. Link-local destinations (including cloud metadata services) are refused; in multi-tenant mode a tenant's destinations must also not resolve to loopback or private addresses unless the platform allows it. Forwarded records carry the opened (plaintext) fields, so protect the receiver accordingly.
 
 Example (Compose environment):
 
@@ -100,6 +104,13 @@ SENDORA_AUDIT_RETENTION_DAYS=365
 - `GET /api/metrics` (Prometheus) is off unless `SENDORA_METRICS_TOKEN_FILE` is set. It includes `sendora_audit_write_failures_total`, `sendora_audit_forward_dropped_total{sink}`, `sendora_audit_forward_failed_total{sink}` and `sendora_audit_forward_queue_length{sink}`.
 
 Details: [Configuration](Configuration#audit-log) and the repository's [`docs/configuration.md`](https://github.com/sendora-app/sendora/blob/main/docs/configuration.md#forwarding-the-audit-log).
+
+## Upgrading from 0.2
+
+- The audit chain written by 0.2 was authenticated with a key derived from the old database key. After the upgrade (`sendora-db upgrade-encryption`) the chain is checked under the new `audit-mac` key, so verification reports it as **broken from its first record**. The records themselves stay readable until retention removes them. Export the log (and keep the receiver's forwarded copy) before upgrading if you need to show it was intact; start a new database if an unbroken chain from the first record matters.
+- Backups made before the upgrade are 0.2 databases and need the same conversion after a restore.
+
+See [Upgrades and Backups](Upgrades-and-Backups).
 
 ## Upgrading from the activity log
 

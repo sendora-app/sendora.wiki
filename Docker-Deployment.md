@@ -1,7 +1,7 @@
 Running Sendora with Docker and Docker Compose in depth: the image, the ready-made Compose files, Linux ownership, HTTPS reverse proxies (Caddy and nginx), settings, upgrades and backups.
 
 > [!IMPORTANT]
-> Run **exactly one Sendora container per data directory**. Multiple live instances, shared SQLite mounts and replica scaling are not supported: startup recovery and background jobs assume exclusive use, and upload and integrity locks are process-local.
+> Run **exactly one Sendora container per data directory**. Multiple live instances, shared SQLite mounts and replica scaling are not supported: startup recovery and background jobs assume exclusive use, and upload and integrity locks are process-local. Several replicas are only possible with the **Cluster** flavour (PostgreSQL on Kubernetes, preview), not with Docker.
 
 **Contents**
 
@@ -32,6 +32,8 @@ Running Sendora with Docker and Docker Compose in depth: the image, the ready-ma
 
 For Kubernetes see [Kubernetes Deployment](Kubernetes-Deployment).
 
+One image runs all three flavours ([Choosing a flavour](https://github.com/sendora-app/sendora/blob/main/docs/CHOOSING-A-FLAVOUR.md)). With Docker you run one of the two Community flavours: **single-tenant** (the default, everything on this page) or **multi-tenant** (`SENDORA_FLAVOUR=multi`, see [Multi-tenant](Multi-Tenant)). The **Cluster** flavour (`SENDORA_FLAVOUR=cluster`, preview) needs Kubernetes and PostgreSQL and is not run with Docker or Compose. Without `SENDORA_FLAVOUR` the mode is detected from the data directory.
+
 ---
 
 ## The image
@@ -42,12 +44,12 @@ The image is built by the multi-stage [`Dockerfile`](https://github.com/sendora-
 
 | Stage | Base | What it does |
 |---|---|---|
-| `web` | `node:22-alpine` (pinned by digest, always built on the build platform) | `npm ci` and `npm run build` of the Vue frontend (`web/dist`) |
-| `sqlcipher` | `golang:1.26-trixie` (pinned by digest) | Downloads **official SQLCipher 4.20.0 source** from `https://github.com/sqlcipher/sqlcipher/archive/refs/tags/v4.20.0.tar.gz`, checks SHA-256 `38705f51b61ac0636a5fd064f9a77fafabc7227b2aa2513f1b14c8bb1102affc`, builds it with OpenSSL as `libsqlcipher.so.0` with its own header directory and `sqlcipher.pc`, builds the `sqlcipher` command-line shell (used only during the build), and checks `PRAGMA cipher_version` is `4.20.0` |
-| `build` | the `sqlcipher` stage | Compiles Go 1.26 with CGO: `/sendora` (with `-X main.version=${VERSION}`, build argument `VERSION`, default `0.2.0`), then checks with `ldd` that it links `libsqlcipher.so.0` and no system `libsqlite3`. Since 0.2.0 there is one binary: the runtime image installs `/usr/local/bin/sendora-db` and `/sendora-db` as links to `/sendora`, so `sendora-db <command>` keeps working |
+| `web` | `node:26-alpine` (pinned by digest, always built on the build platform) | `npm ci` and `npm run build` of the Vue frontend (`web/dist`) |
+| `sqlcipher` | `golang:1.27-trixie` (Go 1.27.4, pinned by digest) | Downloads **official SQLCipher 4.20.0 source** from `https://github.com/sqlcipher/sqlcipher/archive/refs/tags/v4.20.0.tar.gz`, checks SHA-256 `38705f51b61ac0636a5fd064f9a77fafabc7227b2aa2513f1b14c8bb1102affc`, builds it with OpenSSL as `libsqlcipher.so.0` with its own header directory and `sqlcipher.pc`, builds the `sqlcipher` command-line shell (used only during the build), and checks `PRAGMA cipher_version` is `4.20.0` |
+| `build` | the `sqlcipher` stage | Compiles with CGO: `/sendora`, with the build arguments `VERSION` (default `0.3.0-dev`; release images set the release), `REVISION` and `SOURCE_URL` passed as `-X main.version`, `main.revision` and `main.sourceURL`. Then checks with `ldd` that it links `libsqlcipher.so.0` and no system `libsqlite3`. There is one binary: the runtime image installs `/usr/local/bin/sendora-db` and `/sendora-db` as links to `/sendora`, so `sendora-db <command>` works |
 | runtime | `debian:trixie-slim` (pinned by digest) | The final image, below |
 
-Base images are pinned by digest (the tag stays for readability); Dependabot proposes updates. Since 0.1.5 the build and the runtime use Debian 13 "trixie": Debian 12 "bookworm" left regular security support in July 2026.
+Base images are pinned by digest (the tag stays for readability); Dependabot proposes updates. The build and the runtime use Debian 13 "trixie": Debian 12 "bookworm" left regular security support in July 2026.
 
 The SQLCipher library gets its own names (library, header directory, pkg-config name) so it can never be mixed up with a system SQLite. The application also checks the engine version every time it opens a database and refuses any other engine.
 
@@ -58,14 +60,14 @@ The SQLCipher library gets its own names (library, header directory, pkg-config 
 | Base | Debian 13 "trixie" slim |
 | Packages | `ca-certificates`, `tzdata` (time zones), `libssl3t64` (OpenSSL 3). No `wget` or `curl`: the health check is built into Sendora |
 | Privileges | No setuid or setgid programs (removed and checked at build time) |
-| SQLCipher | `/usr/local/lib/libsqlcipher.so*` only; since 0.1.5 the `sqlcipher` shell is no longer in the runtime image. Sendora checks the engine version at every start and logs it |
+| SQLCipher | `/usr/local/lib/libsqlcipher.so*` only; the `sqlcipher` shell is not in the runtime image. Sendora checks the engine version at every start and logs it |
 | Sendora | `/sendora` (entry point). The Go executable is dynamically linked, **not static**. |
-| Offline tool | `/usr/local/bin/sendora-db`, a link to `/sendora` since 0.2.0 (see [Installation from Source](Installation-From-Source#the-offline-tool-sendora-db)) |
+| Offline tool | `/usr/local/bin/sendora-db`, a link to `/sendora` (see [Installation from Source](Installation-From-Source#the-offline-tool-sendora-db)) |
 | User | `app`, **UID/GID 10001**; the container runs as `10001:10001` |
 | Data | `/data`, owned by `app`, declared as a `VOLUME` |
-| Licences | `/usr/share/licenses/sendora/LICENSE`, `/usr/share/licenses/sqlcipher/LICENSE.md` |
+| Licences | `/usr/share/licenses/sendora/` (`LICENSE`, `NOTICE`, `LICENSE-ADDITIONAL-TERMS.md`, `TRADEMARKS.md`), `/usr/share/licenses/sqlcipher/LICENSE.md` |
 | Port | `EXPOSE 8080` |
-| Labels | OCI labels `org.opencontainers.image.title`, `description`, `source`, `url`, `licenses`, `version` and `revision` |
+| Labels | OCI labels `org.opencontainers.image.title`, `description`, `source`, `url`, `licenses` (`AGPL-3.0-or-later`), `version` and `revision` |
 
 Environment defaults set in the image:
 
@@ -82,7 +84,7 @@ Environment defaults set in the image:
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 CMD ["/sendora", "healthcheck"]
 ```
 
-- `sendora healthcheck` (new in 0.1.5, replaces `wget`) requests `http://127.0.0.1:$PORT/api/health` with a 2-second timeout and exits non-zero on failure. The start period covers a first start or an integrity check of a large database.
+- `sendora healthcheck` requests `http://127.0.0.1:$PORT/api/health` with a 2-second timeout and exits non-zero on failure. The start period covers a first start or an integrity check of a large database.
 
 - `/api/health` answers `{"status":"ok"}`. It reports **process health only**: not storage state, SMTP readiness or the HTTPS route. It shows no version number (the running version is shown in the footer to signed-in users and to administrators under Statistics).
 - The check follows the container's `PORT`. If you change it, also change the published port and the proxy upstream. Changing only the **host** side of a port mapping needs none of that.
@@ -91,16 +93,16 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 CMD ["/se
 ### Building the image yourself
 
 ```sh
-docker build --build-arg VERSION=0.2.0 --build-arg REVISION=$(git rev-parse HEAD) -t registry.example.com/sendora:0.2.0 .
+docker build --build-arg VERSION=0.3.0 --build-arg REVISION=$(git rev-parse HEAD) -t registry.example.com/sendora:0.3.0 .
 ```
 
-Building needs network access for the base images, npm packages, Go modules and the SQLCipher source.
+Building needs network access for the base images, npm packages, Go modules and the SQLCipher source. The footer's **Source code** link points at the release tag `v${VERSION}`; a fork or modified build must point it at its own source with `--build-arg SOURCE_URL=...` (or `SENDORA_SOURCE_URL` at run time), as the AGPL requires ([configuration](https://github.com/sendora-app/sendora/blob/main/docs/configuration.md)).
 
 ---
 
 ## Database key and data folder
 
-Sendora encrypts its database and the stored share files with an external key. Create it **once** and back it up immediately (password manager or other protected off-site storage):
+Sendora encrypts its database with an external key (SQLCipher), and the keys for per-column encryption and for the stored share files are wrapped by a key derived from it ([Encryption](Encryption)). In multi-tenant mode it is the master key from which every tenant's keys are derived. Create it **once** and back it up immediately (password manager or other protected off-site storage):
 
 ```sh
 (umask 077; set -C; openssl rand 32 > database.key)
@@ -166,7 +168,7 @@ The folder [`deploy/compose/`](https://github.com/sendora-app/sendora/tree/main/
 
 | Variable | Default in `.env.example` | Meaning |
 |---|---|---|
-| `SENDORA_VERSION` | `0.2.0` | Image tag, a release without the `v`. **Required**; pin it, do not use `latest`. |
+| `SENDORA_VERSION` | a release tag; set it to `0.3.0` | Image tag, a release without the `v`. **Required**; pin it, do not use `latest`. |
 | `SENDORA_BIND` | `127.0.0.1` | Host address the port is published on |
 | `SENDORA_PORT` | `8080` | Host port |
 | `APP_URL` | `http://localhost:8080` | Public address (links, callbacks, origin checks, secure cookies) |
@@ -183,8 +185,8 @@ The folder [`deploy/compose/`](https://github.com/sendora-app/sendora/tree/main/
 - Sets `APP_URL`, `SENDORA_DB_KEY_FILE=/run/secrets/sendora_db_key`, `SENDORA_DB_INITIALIZE` and `TZ`.
 - Loads `sendora.env` if it exists (`required: false`).
 - Mounts `${SENDORA_DATA_DIR}` at `/data` and the key as a Compose secret.
-- Hardening: `read_only: true` root filesystem, a 1 GB `tmpfs` at `/tmp`, `no-new-privileges:true`, `cap_drop: [ALL]`.
-- Resource limits (since 0.1.5): `mem_limit: 1g`, `cpus: 2`, `pids_limit: 200`. Raise `mem_limit` for very large database imports or many parallel transfers.
+- Hardening: `read_only: true` root filesystem, a 1 GB `tmpfs` at `/tmp`, `no-new-privileges:true`, all capabilities dropped (`cap_drop: ALL`).
+- Resource limits: `mem_limit: 1g`, `cpus: 2`, `pids_limit: 200`. Raise `mem_limit` for very large database imports or many parallel transfers.
 - The image's built-in health check (`sendora healthcheck`) is used; no `healthcheck:` block is needed.
 
 ### First start
@@ -257,10 +259,17 @@ The [`Caddyfile`](https://github.com/sendora-app/sendora/blob/main/deploy/compos
 # Caddy obtains and renews the certificate for SENDORA_DOMAIN automatically.
 {$SENDORA_DOMAIN} {
 	encode zstd gzip
-	# Large uploads arrive in 8 MB chunks; long downloads must not time out.
-	request_body {
+	# Uploads arrive in 8 MB chunks; the database import (Admin -> Backups) sends
+	# the whole backup in one request of up to 4 GiB.
+	@import path /api/backups/import
+	@other not path /api/backups/import
+	request_body @other {
 		max_size 100MB
 	}
+	request_body @import {
+		max_size 4GB
+	}
+	# Long downloads must not time out.
 	reverse_proxy sendora:8080 {
 		transport http {
 			read_timeout 10m
@@ -327,7 +336,7 @@ secrets:
 
 - Compose loads `docker-compose.override.yml` automatically when you use no `-f` flags; with the HTTPS override add `-f docker-compose.override.yml` as well.
 - On Linux the file must be readable by UID 10001, for example `sudo chown root:10001 smtp_password && sudo chmod 0440 smtp_password`.
-- Since 0.1.5 Sendora **refuses to start** when `JWT_SECRET_FILE`, the SMTP password file or a provider client-secret file is group-writable, accessible to others or owned by another user than root or the Sendora user (the rule of the database key file). A secret given as a plain environment variable works but is logged as a warning (never the value).
+- Sendora **refuses to start** when `JWT_SECRET_FILE`, the SMTP password file or a provider client-secret file is group-writable, accessible to others or owned by another user than root or the Sendora user (the rule of the database key file). A secret given as a plain environment variable works but is logged as a warning (never the value).
 - Trailing line breaks are removed; the file may be at most 64 KiB. A `_FILE` variable pointing to a missing file stops the container.
 
 ---
@@ -353,6 +362,7 @@ Keep the backend unreachable except through the trusted proxy.
 |---|---|
 | Allow all methods the application uses, including **`PATCH`** | Upload chunks use `PATCH` |
 | Request body limit of at least **64 MiB** (100 MB recommended) | Browsers send 8 MiB chunks; the API permits up to 64 MiB per chunk |
+| A larger body limit (up to 4 GiB) for `/api/backups/import`, if you use the database import | The import in Admin → Backups sends the whole backup in one request |
 | Long read timeouts (10 minutes) and no write timeout for responses | Download preparation (ZIP, verified snapshots) can be slow, and large transfers take long |
 | Request buffering off | Chunks stream to Sendora instead of being spooled by the proxy |
 | No transformation or compression of download responses | Downloads must keep their exact size and checksum |
@@ -457,7 +467,7 @@ The repository root contains a [`docker-compose.yml`](https://github.com/sendora
 | `APP_URL` | commented example `https://files.example.com` | `${APP_URL:-http://localhost:8080}` |
 | `TZ` | `UTC` | `${TZ:-UTC}` |
 | Settings file | none (add `SENDORA_<SETTING>` under `environment:`) | `sendora.env` |
-| Hardening flags | read-only root, tmpfs, `no-new-privileges`, `cap_drop: ALL`, resource limits (since 0.1.5) | the same |
+| Hardening flags | read-only root, tmpfs, `no-new-privileges`, `cap_drop: ALL`, resource limits | the same |
 
 It also shows the optional `JWT_SECRET` (at least 32 random characters; otherwise a secret is generated and stored in the database).
 
@@ -494,7 +504,7 @@ docker run -d --name sendora -p 127.0.0.1:8080:8080 \
   -e SENDORA_DB_KEY_FILE=/run/secrets/database.key \
   -e SENDORA_DB_INITIALIZE=true \
   -e APP_URL=http://localhost:8080 \
-  ghcr.io/sendora-app/sendora:0.2.0
+  ghcr.io/sendora-app/sendora:0.3.0
 docker logs sendora | grep "setup code"
 ```
 
@@ -514,7 +524,30 @@ After setup, recreate the container **without** `SENDORA_DB_INITIALIZE=true` and
    (From source: `git pull` and `docker compose up -d --build`.)
 3. Check `docker compose logs sendora`.
 
-Database migrations run at start and only add tables or columns. **Upgrading to 0.1.5 signs everyone out** (tokens are now signed with derived keys); new defaults of 0.1.5 apply only to new installations. Going back to an older version is not supported: restore the backup made before the upgrade instead. More: [Upgrades and Backups](Upgrades-and-Backups).
+Database migrations run at start and only add tables or columns. Going back to an older version is not supported: restore the backup made before the upgrade instead. More: [Upgrades and Backups](Upgrades-and-Backups).
+
+### Upgrading from 0.2 to 0.3
+
+0.3 encrypts stored values per column and stores share files under the installation's own `files` key. A 0.2 installation needs two **offline** conversions before it works again ([upgrade notes](https://github.com/sendora-app/sendora/blob/main/docs/CHOOSING-A-FLAVOUR.md#upgrading-from-02-to-03)):
+
+- A 0.2 database is **refused at start** ("run: sendora-db upgrade-encryption") until `sendora-db upgrade-encryption` has converted it. The tool first writes a safety copy next to the database (`sendora.db.pre-column-encryption-<timestamp>`).
+- Share files written by 0.2 are **refused (HTTP 503)** until the files-reencrypt job has rewritten them: `sendora-db files-reencrypt` offline, or `POST /api/admin/keys/reencrypt-files` as an administrator. `verify-files` reports such files as `legacy-key`.
+- The audit chain written by 0.2 is not converted: after the upgrade its verification reports a break from the first record. The records stay readable. Start a new database if an unbroken chain matters.
+
+Without `SENDORA_FLAVOUR`, 0.3 starts in the same mode 0.2 used. Single-tenant with the Compose files, after a full backup of `data` and the key:
+
+```sh
+# .env: SENDORA_VERSION=0.3.0
+docker compose pull
+docker compose stop sendora
+docker compose run --rm --no-deps --entrypoint sendora-db sendora \
+  upgrade-encryption -source /data/sendora.db -data-dir /data
+docker compose run --rm --no-deps --entrypoint sendora-db sendora \
+  files-reencrypt -source /data/sendora.db -data-dir /data
+docker compose up -d
+```
+
+`SENDORA_DB_KEY_FILE` is set in the service, so `-key-file` can be omitted. **Multi-tenant**: convert the platform database once with `upgrade-encryption -platform -data-dir /data`, then every tenant (the directories in `/data/tenants`) with `upgrade-encryption -source /data/tenants/<id>/sendora.db -data-dir /data/tenants/<id> -tenant <id>`, and run `files-reencrypt` per tenant with the same `-source`, `-data-dir` and `-tenant`. A tenant imported from a single-tenant installation may need `-legacy-root` (see the upgrade notes). Check the installation, then delete the safety copies. Backups made before the upgrade are 0.2 databases and need the same conversion after a restore.
 
 ---
 
@@ -532,6 +565,7 @@ docker compose start
 - Use `sudo` and `-p` on Linux so the archive can read the UID 10001 files and keeps their ownership.
 - Store backups outside the server, protected; they contain unencrypted shared files.
 - Restore into a folder owned by UID 10001, with the **same key**, and start with `SENDORA_DB_INITIALIZE=false`.
+- In multi-tenant mode the folder holds `platform.db` and `tenants/` (one database and file store per tenant); back up the whole folder the same way.
 
 More: [Upgrades and Backups](Upgrades-and-Backups).
 
@@ -539,7 +573,7 @@ More: [Upgrades and Backups](Upgrades-and-Backups).
 
 ## Offline maintenance with sendora-db
 
-The image includes `sendora-db` for verified offline backups, verification, plaintext migration and MFA resets ([all commands](Installation-From-Source#the-offline-tool-sendora-db)). Run it only while Sendora is stopped, in a one-off container using the same volume and key:
+The image includes `sendora-db` for verified offline backups, verification, the 0.2 → 0.3 conversion, key rotation, plaintext migration and MFA resets ([all commands](Installation-From-Source#the-offline-tool-sendora-db)). Run it only while Sendora is stopped, in a one-off container using the same volume and key:
 
 ```sh
 docker compose stop sendora
@@ -568,6 +602,10 @@ docker compose start sendora
 | `database missing; explicit initialization required` | New, empty data folder: start once with `SENDORA_DB_INITIALIZE=true`. If you expected data, check `SENDORA_DATA_DIR`. |
 | `database cannot be read with supplied key` | Wrong key for this database |
 | `plaintext database requires offline SQLCipher migration` | Old unencrypted database; see [Installation from Source](Installation-From-Source#migrating-a-plaintext-database-to-sqlcipher) |
+| `the database holds plaintext in columns that must be encrypted ...; run: sendora-db upgrade-encryption` | A 0.2 database started with 0.3; see [Upgrading from 0.2 to 0.3](#upgrading-from-02-to-03) |
+| Downloads of older shares answer HTTP 503 after the upgrade to 0.3 | Files written by 0.2 still wait for `sendora-db files-reencrypt` or Admin → Keys |
+| Audit chain broken from the first record after the upgrade to 0.3 | Expected for a chain written by 0.2; see [Upgrading from 0.2 to 0.3](#upgrading-from-02-to-03) |
+| Start stops with a message about `SENDORA_FLAVOUR` | Contradictory or unknown value, for example `SENDORA_FLAVOUR=single` with `SENDORA_MULTI_TENANT=true` |
 | `configuration: SENDORA_...: ...` | Invalid value in `sendora.env`, or a `_FILE` points to a missing file |
 | Setup page asks for a code | `docker compose logs sendora \| grep "setup code"` |
 | Sign-in fails or links use the wrong host | `APP_URL` does not match the address in the browser |
@@ -575,7 +613,7 @@ docker compose start sendora
 | Uploads fail with HTTP 413 | Proxy body limit below the chunk size |
 | Large downloads break off | Proxy timeouts too short, or buffering/compression enabled |
 | Container `unhealthy` | `docker inspect --format '{{json .State.Health}}' <container>` shows the output of `sendora healthcheck`; check the logs for a start-up error |
-| `... is writable by the group or accessible to others` / owned by another user (a `*_FILE` secret) | Since 0.1.5 the rule of the key file applies to every secret file: `chown root:10001` with mode 0440, or `chown 10001` with mode 0400 |
+| `... is writable by the group or accessible to others` / owned by another user (a `*_FILE` secret) | The rule of the key file applies to every secret file: `chown root:10001` with mode 0440, or `chown 10001` with mode 0400 |
 | Caddy cannot get a certificate | DNS does not point to the server, or ports 80/443 are closed |
 
 More: [Troubleshooting](Troubleshooting).

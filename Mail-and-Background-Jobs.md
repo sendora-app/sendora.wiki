@@ -10,8 +10,9 @@ All code is in `internal/app/` unless stated otherwise.
 
 | Aspect | Behaviour |
 |---|---|
+| Settings | Read through `smtpSetting` (`mt_tenant.go`): a tenant without an SMTP server of its own uses the platform's default mail server as a whole (multi-tenant and Cluster). |
 | Precondition | `smtpConfigured()`: `smtp_host` set, `smtp_port` 1–65535, sender (`smtp_from`, else `smtp_user`) parses as an address, `smtp_tls` ∈ `none`/`tls`/`starttls`. |
-| Connection | 15 s dial timeout, 30 s deadline for the whole conversation. `tls` = implicit TLS; `starttls` = plain then `STARTTLS`; TLS ≥ 1.2 with `ServerName = smtp_host`. |
+| Connection | 15 s dial timeout, 30 s deadline for the whole conversation. `tls` = implicit TLS; `starttls` = plain then `STARTTLS`; TLS ≥ 1.2 with `ServerName = smtp_host`. A tenant's own SMTP server is dialled through `netguard.Control` (no platform-internal addresses). |
 | Auth | `smtp.PlainAuth` when `smtp_user` is set (Go's `net/smtp` only sends PLAIN over TLS or to localhost). |
 | Message | `mailMessageReplyTo`: `From`, optional `Reply-To` (`smtp_reply_to`), `To`, Q-encoded `Subject` (CR/LF removed), `Date`, `Message-ID` on the sender's domain, `Auto-Submitted: auto-generated`, `text/plain; charset=UTF-8`, quoted-printable body. |
 | Errors to the browser | Only the test button shows them, mapped to fixed categories by `smtpErrorCategory`; details go to the server log. |
@@ -93,20 +94,24 @@ reserveDownload (tx)      INSERT download_mail_outbox status='reserved'
         │                 (refused with 503 + Retry-After 30 when ≥1000 reserved/pending)
 first 200/206 header      UPDATE status='pending', data.StartedAt=..., wake worker      shares.go → downloadResponse
 response never starts     DELETE reserved row                                          releaseDownloadMail
-process restart           DELETE all 'reserved' rows                                   server.go → New
-worker                    oldest pending with next_attempt<=now → render share_downloaded → sendMail
+server start              DELETE all 'reserved' rows (ReleaseAllReserved)              server.go → newServer
+worker                    oldest pending with next_attempt<=now (NextDue)
+  claim (own tx)          next_attempt = now + 2 min lease; mail only after a clean commit   barrier.Claim
+                          → render share_downloaded → sendMail
   success                 DELETE row
   failure                 attempts++, next_attempt = now + attempts×30s; after 3 → status='failed'
                           (only the newest 1000 failed rows are kept)
 ```
 
-Worker: `mail.go` → `RunDownloadMail` / `processDownloadMail`, one goroutine, polls every second or when `downloadMailWake` is signalled. Delivery is at-least-once: a crash after SMTP acceptance may send a duplicate. Data stored per row: `ShareName`, `DownloadCount`, `FileName`/`FileNames` (full paths joined by ", "), `StartedAt`.
+Worker: `mail.go` → `RunDownloadMail` / `processDownloadMail`, one goroutine, polls every second or when `downloadMailWake` is signalled. The claim runs in a transaction of its own through `internal/barrier`: only a claim whose commit outcome is clean sends the mail; an unknown outcome is logged, counted in `sendora_commit_outcome_unknown_total`, and the job is retried later. In the Cluster flavour the claim also checks the tenant's job fence (`jobFence`), so a former controller leader sends nothing, and web replicas wake the leader's worker with a `download_mail` work signal. Delivery is at-least-once: a crash after SMTP acceptance may send a duplicate. Data stored per row: `ShareName`, `DownloadCount`, `FileName`/`FileNames` (full paths joined by ", "), `StartedAt`.
 
 Note: when the outbox is full, downloads of shares whose owner has an email address are refused (503) until it drains.
 
 ## The maintenance job
 
-`jobs.go` → `RunJobs` starts the outbox worker, writes `system_start` (`auditStartup`), starts one full audit chain verification in the background, runs `maintain()` once, then every 10 minutes. After each tick, if `backups_enabled` and more than 24 h since the last successful backup in this process: `autoBackup` → `makeBackup()` then `pruneBackups()` (keep `backup_keep` newest `sendora-encrypted-*`), audited as `backup_created_auto` / `backup_failed_auto` and `backup_pruned`. The first automatic backup therefore runs about 10 minutes after start. `GracefulStop` cancels the loop, waits for it (bounded) and writes `system_stop`.
+`jobs.go` → `RunJobs` starts the outbox worker (`RunDownloadMail`) and the key-job worker (`RunKeyJobs`), writes `system_start` (`auditStartup`; skipped for Cluster tenants), starts the audit forwarding heartbeat and one full audit chain verification in the background, runs `maintain()` once, then every 10 minutes. After each tick, if `backups_enabled` and more than 24 h since the last successful backup: `autoBackup` → `makeBackup()` then `pruneBackups()` (keep `backup_keep` newest `sendora-encrypted-*`) and the remote copy (`copyBackupRemote`), audited as `backup_created_auto` / `backup_failed_auto` and `backup_pruned`. In single-tenant mode "last backup" starts at the process start, so the first automatic backup runs about 10 minutes after start; a tenant's server takes the age of its newest backup (`initialLastBackup`), because tenants are opened and closed many times a day. `GracefulStop` cancels the loop, waits for it (bounded) and writes `system_stop`.
+
+In the multi-tenant flavour every open tenant server runs `RunJobs`, and `TenantHost` opens idle tenants every `tenant_maintenance_hours` for `RunTenantMaintenance`. In the Cluster flavour only the controller leader runs them; web replicas only serve.
 
 `maintain()` in order:
 
@@ -118,19 +123,22 @@ Note: when the outbox is full, downloads of shares whose owner has an email addr
 | 3a | Password expiry reminders | `warnExpiringPasswords` (`password_rotation.go`): when `account_password_max_age_days > 0`, SMTP and a trusted base URL exist, one `password_expiry_warning` mail per local, non-exempt, enabled account with a verified address whose password expires within 7 days (`password_expiry_warned_at`, cleared at every password change); audited as `password_expiry_warning_sent`. |
 | 4 | Delete old share files | If `auto_clean_files`: non-active shares whose `COALESCE(expires_at, created_at)` is older than `clean_files_days` → `removeShareIf` (re-checked under the write lock); one `share_files_purged` record per run. |
 | 5 | Stale uploads | Sessions older than 24 h → `removeUploadSession` under the upload stripe, after re-checking the session still exists. |
-| 6 | Expired rows | `revoked_access_tokens`, `verification_attempts`, `refresh_tokens`, `refresh_spent`, `password_resets`, `email_verifications`; `mfa_reset_requests` that expired or were used. |
+| 6 | Expired rows | `PruneExpiredCredentials`: `revoked_access_tokens`, `verification_attempts`, `refresh_tokens`, `refresh_spent`, `password_resets`, `email_verifications`; `mfa_reset_requests` that expired or were used. |
+| 6a | Idempotency keys | Keys older than 24 hours (`idempotencyTTL`). |
 | 7 | Download history | `downloads` older than 90 days; `BlankDownloadIPs` empties stored recipient addresses while `audit_log_ip` is off. |
 | 8 | Unverified registrations | Delete users with `pending_registration=1`, unverified, older than 48 h, with a password, no provider link, no shares, no upload sessions (`account_removed_auto`). |
 | 9 | Open-link guests | Guests of expired, unused child invites (no upload session), then those child invites (`account_removed_auto`). |
 | 10 | IP bans | `pruneIPBans`: bans that ended and had no strike for 24 h. |
-| 11 | Audit retention | `purgeAudit` → `store.AuditPurge`: records older than `audit_retention_days` (90–365) are removed and the last removed seq/hash stored in `audit_checkpoint` in the same transaction (`audit_purged`). A purge is refused when the records to be removed do not verify; `audit_purge_failed` is recorded once when purging starts to fail. |
+| 11 | Audit retention | `purgeAudit` → `Store.AuditPurge`: records older than `audit_retention_days` (90–365) are removed and the last removed seq/hash stored in `audit_checkpoint` in the same transaction (`audit_purged`). A purge is refused when the records to be removed do not verify; `audit_purge_failed` is recorded once when purging starts to fail. |
+| 12 | Remote deletions | `kickDeletes`: queued deletions of remote objects and their retries. |
 
-Each step reads its candidates into a slice and closes the rows before acting (single connection). Errors are logged or ignored; the job never stops the server.
+The statements are methods of the maintenance repository (`s.St.Repos().Maintenance()`); each returns its candidates as a complete slice, so the single connection is free again before the step acts. Errors are logged or ignored; the job never stops the server.
 
-Time comparison: `created_at` columns hold SQLite's `CURRENT_TIMESTAMP` (UTC text), so the stale-upload, download-history and pending-registration cut-offs are formatted as UTC text before comparing (`staleBefore` in `jobs.go`). `expires_at` values are written by Go and compared with a Go `time.Time`. Only the fallback `COALESCE(expires_at, created_at)` for shares without an expiry still mixes the two (an hour's difference at most).
+Time comparison: the stale-upload, download-history and pending-registration cut-offs are passed to the repository as UTC text (`staleBefore` in `jobs.go`); the adapter compares them in UTC (SQLite `datetime(col)`, PostgreSQL `AT TIME ZONE 'UTC'`). `expires_at` values are written by Go and compared with a Go `time.Time`.
 
 ## Other background goroutines
 
 * Audit forwarding sinks (`audit_forward.go`): one goroutine per configured destination with a 10,000-record queue, exponential backoff (1 s to 5 min), chain-head heartbeat every 5 minutes. The audit log itself is written synchronously by the request ([Audit log](Audit-Log)).
 * Background full verification of the audit chain at start (`RunJobs`).
-* No other timers: rate-limit buckets, MFA token IDs and WebAuthn challenges are cleaned lazily when touched.
+* Key-job worker (`keys_admin.go` → `RunKeyJobs`): runs the rotations, retirements and file re-encryptions of Admin → Keys and the operator's forced rotations one at a time, in small compare-and-swap batches (`internal/keyops`); it wakes on a request (`WakeKeyJobs`) or every minute and continues a job a restart interrupted. It runs only where the control log may be written: the process itself in the Community flavours, the controller leader in the Cluster flavour.
+* No other timers: rate-limit buckets, MFA token IDs and spent WebAuthn ceremony IDs are cleaned lazily when touched.

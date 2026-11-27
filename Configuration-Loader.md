@@ -6,24 +6,27 @@ See also: [Data model: settings and groups](Data-Model-and-Migrations#settings-a
 
 | Kind | Read where | Examples |
 |---|---|---|
-| Runtime variables (process level, not settings; `serverEnvNames` in `config.go`) | `main.go`, `server.go` → `New`, `integrity.go`, `ipban.go`, `admin_allowlist.go`, `audit_forward.go`, `ops.go` | `HOST`, `PORT`, `DATA_DIR`, `APP_URL`, `JWT_SECRET`, `SENDORA_DB_KEY_FILE`, `SENDORA_DB_INITIALIZE`, `SENDORA_SETUP_CODE`, `SENDORA_TRUSTED_PROXIES`, `SENDORA_FORCE_LOCAL_LOGIN`, `SENDORA_DISABLE_IP_BANS`, `SENDORA_DISABLE_ADMIN_IP_ALLOWLIST`, `SENDORA_VERIFIED_DOWNLOAD_MAX_BYTES`, `SENDORA_AUDIT_FORWARD_WEBHOOK_TOKEN_FILE`, `SENDORA_METRICS_TOKEN_FILE`. The retired `SENDORA_LOGGING_ENABLED` and `SENDORA_LOG_RETENTION_HOURS` are accepted and ignored. |
+| Runtime variables (process level, not settings; `serverEnvNames` in `config.go`) | `main.go`, `main_multitenant.go`, `main_cluster.go`, `internal/flavour`, `server.go` → `newServer`, `integrity.go`, `ipban.go`, `admin_allowlist.go`, `audit_forward.go`, `ops.go`, `keys_admin.go`, `mt_*.go` | `HOST`, `PORT`, `DATA_DIR`, `APP_URL`, `JWT_SECRET`, `SENDORA_DB_KEY_FILE`, `SENDORA_DB_INITIALIZE`, `SENDORA_SETUP_CODE`, `SENDORA_TRUSTED_PROXIES`, `SENDORA_FORCE_LOCAL_LOGIN`, `SENDORA_DISABLE_IP_BANS`, `SENDORA_DISABLE_ADMIN_IP_ALLOWLIST`, `SENDORA_VERIFIED_DOWNLOAD_MAX_BYTES`, `SENDORA_AUDIT_FORWARD_WEBHOOK_TOKEN_FILE`, `SENDORA_METRICS_TOKEN_FILE`, `SENDORA_KEY_OPS_PER_HOUR`; flavour selection `SENDORA_FLAVOUR`, `SENDORA_ROLE`; multi-tenant `SENDORA_MULTI_TENANT`, `SENDORA_BASE_DOMAIN`, `SENDORA_PLATFORM_SETUP_CODE`, `SENDORA_RESTART_MODE`, `SENDORA_ALLOW_SELF_RESTART`; Cluster `SENDORA_PG_*`, `SENDORA_LEASE_NAME`, `SENDORA_LEASE_SECONDS`, `SENDORA_POD_NAME`, `SENDORA_COORD_POLL_SECONDS`, `SENDORA_K8S_API`, `SENDORA_KEY_*` (`internal/flavour/cluster.go`). The retired `SENDORA_LOGGING_ENABLED` and `SENDORA_LOG_RETENTION_HOURS` are accepted and ignored. |
 | Settings (rows in `settings`) | `internal/app/config.go` → `applyConfig` | `SENDORA_SMTP_HOST`, `SENDORA_MFA_POLICY`, ... — one per admin setting |
 | Sign-in providers | `config.go` → `applyProviderConfig` | `SENDORA_PROVIDER_<ID>_<FIELD>` |
+| Platform settings (multi-tenant and Cluster) | `internal/platform/settings.go` → `ApplyEnv` | `SENDORA_<PLATFORM SETTING>`, e.g. `SENDORA_PLATFORM_STORAGE_*`, `SENDORA_NEW_TENANT_STORAGE_OFFER` |
 
 ## When it runs
 
-`internal/app/server.go` → `New` calls `s.applyConfig()` right after the signing secret is set up, on **every** start. An error panics with `configuration: <VARIABLE>: <reason>` and the server does not start. The configuration always wins over values stored by the admin screen.
+`internal/app/server.go` → `newServer` calls `s.applyConfig()` right after the signing secret is set up, on **every** start, and `initStorage` right after it. An error panics with `configuration: <VARIABLE>: <reason>` and the server does not start. The configuration always wins over values stored by the admin screen.
+
+In the multi-tenant and Cluster flavours every tenant server runs `applyConfig` when it is opened, so the same `SENDORA_*` setting applies to every tenant; the `storage_*` settings are skipped for tenants (except `backup_remote_enabled`), because the platform decides where tenants' files go (`SENDORA_PLATFORM_STORAGE_*`). The warnings are logged once per process, not per tenant.
 
 ## Settings from the environment
 
 [`internal/app/config.go`](https://github.com/sendora-app/sendora/blob/main/internal/app/config.go) → `applyConfig`:
 
-1. Load all keys from `settings` whose group is not `secret` or `email_templates`, minus `configExcluded` (`jwt_secret`, `ui_logo`, `ui_favicon`). Only keys that exist in the DB can be configured — new keys must be seeded first (`store.defaults`).
+1. Load all keys from `settings` whose group is not `secret` or `email_templates` (`s.St.Repos().Settings().EditableKeysOrdered`), minus `configExcluded` (`jwt_secret`, `ui_logo`, `ui_favicon`). Only keys that exist in the DB can be configured — new keys must be seeded first (`defaults` in `internal/store/store.go`).
 2. For each key try the names `SENDORA_<KEY IN CAPITALS>` (`settingEnvName`) and then the aliases in `configAliases` (`smtp_pass` → also `SENDORA_SMTP_PASSWORD`). The first name that is set wins.
 3. `readConfigValue(name)`: if `NAME_FILE` is set, read that file (max 64 KiB, trailing `\r\n` removed); otherwise `os.LookupEnv(NAME)`. **An empty but defined variable counts as set** and writes an empty value (which must then pass validation).
-4. Unless the key is in `secretKeys` (`admin.go`: `smtp_pass`): trim spaces and lower-case `TRUE`/`False` to `true`/`false`.
+4. Unless the key is in `secretKeys` (`admin.go`: `smtp_pass` and the object storage secrets `storage_s3_secret_key`, `storage_azure_account_key`, `storage_azure_sas_token`, `storage_gcs_credentials_json`): trim spaces and lower-case `TRUE`/`False` to `true`/`false`.
 5. `normalizeSetting(key, value)` — the same function the admin screen uses.
-6. `UPDATE settings SET value=? WHERE key=?` and record the key in `s.managedSettings`.
+6. `s.St.Repos().Settings().Update(key, value)` (the value is stored encrypted) and record the key in `s.managedSettings`.
 
 Removing a variable makes the setting editable again with its last value (nothing is reset).
 
@@ -38,6 +41,7 @@ After loading, `warnConfig` logs unknown `SENDORA_*` variables, local login swit
 | Order | Validator | File | Keys |
 |---|---|---|---|
 | 1 | `store.ParseQuotaBytes` | `internal/store/policy.go` | `default_storage_quota_bytes` |
+| 1a | `storage.NormalizeSetting` | `internal/storage/settings.go` | the `storage_*` settings (owned keys return here) |
 | 2 | `validateShareSetting` | `share_policy.go` | `require_share_password`, `share_password_*`, `allow_preview` |
 | 3 | `validateAccountSetting` (calls `validatePasswordRotationSetting` in `password_rotation.go` first) | `account_policy.go` | `account_password_*` (min length 8–72, `account_password_max_age_days` 0–365, `account_password_history` 0–24) |
 | 4 | `validateBackgroundSetting` | `branding_background.go` | `ui_builtin_background` |
@@ -50,7 +54,7 @@ After loading, `warnConfig` logs unknown `SENDORA_*` variables, local login swit
 | 11 | `normalizeLocalLoginSetting` | `local_login.go` | `local_login_enabled` |
 | 12 | `normalizeRegistrationDomains` | `registration_domains.go` | `registration_email_domains` |
 
-Keys that no validator owns are stored as given (today only `smtp_pass`). Booleans must be exactly `true`/`false` after step 4; integers use `parseStrictInt` (digits only, inside the range).
+Keys that no validator owns are stored as given (for example `smtp_pass`). Booleans must be exactly `true`/`false` after step 4; integers use `parseStrictInt` (digits only, inside the range).
 
 Checks that are **not** in `normalizeSetting` and therefore only apply in the admin screen (`putSettings`): turning local login off needs a safe state (`localLoginSafe`); changing SMTP host/port/user/TLS needs the password again (`msgSMTPPasswordAgain`); enforcing MFA needs a factor for the acting admin (`msgMFAEnforceSelf`); security settings need a fresh step-up and an `admin_ip_allowlist` must contain the caller's address (`guardSettingsUpdate`, `stepup.go`). Every settings change is audited as `settings_changed` with old and new values (secret values never).
 
@@ -66,7 +70,7 @@ Checks that are **not** in `normalizeSetting` and therefore only apply in the ad
 `applyProviderConfig`:
 
 1. Scan `os.Environ()` for `SENDORA_PROVIDER_*`. The rest (without `_FILE`) must be `<ID>_<FIELD>` with `<ID>` matching `^[A-Z0-9]{1,32}$` and `<FIELD>` in `providerFields`: `CLIENT_SECRET`, `ALLOW_REGISTRATION`, `TRUST_EMAIL`, `ISSUER_URL`, `TENANT_ID`, `CLIENT_ID`, `ENABLED`, `NAME`, `TYPE`, `ICON`. Anything else → startup error.
-2. Per ID (sorted): UUID `config-<id in lower case>` (stable callback `/api/auth/oidc/config-<id>/callback`); `NAME` defaults to the ID; booleans accept `true/1/yes` and `false/0/no` with defaults `ENABLED=true`, `ALLOW_REGISTRATION=false`, `TRUST_EMAIL=false`; every field supports `_FILE`.
+2. Per ID (sorted): UUID `config-<id in lower case>` (stable callback `/api/auth/oidc/config-<id>/callback`); `NAME` defaults to the ID in lower case; booleans accept `true/1/yes` and `false/0/no` with defaults `ENABLED=true`, `ALLOW_REGISTRATION=false`, `TRUST_EMAIL=false`; every field supports `_FILE`.
 3. `validProvider` (same as the admin screen; Entra normalisation forces `TRUST_EMAIL=false`).
 4. Existing provider with linked accounts: type, client ID and issuer may not change → startup error ("use a new `<ID>`"). Empty `CLIENT_SECRET` keeps the stored secret.
 5. Insert or update with `managed=1`.
@@ -78,7 +82,7 @@ The admin API refuses to update or delete managed providers (`providers.go` → 
 
 | Step | File | What to do |
 |---|---|---|
-| 1. Default | `internal/store/store.go` → `defaults` | Add `{"my_key", "<group>", "<default>"}`. `seed` inserts it with `INSERT OR IGNORE` on the next start; existing installs get the default unless a migration inserted another value first (pattern: `migratePasswordPolicy` stores `account_password_max_age_days=0` on installations that already have accounts). Pick the group deliberately (`system`, `ui`, `email`); `SetSetting` would otherwise create it as `system`. |
+| 1. Default | `internal/store/store.go` → `defaults` | Add `{"my_key", "<group>", "<default>"}`. `seed` (`sqlite.Seed`; `postgres.Seed` in the Cluster flavour) inserts missing keys on the next start; existing installs get the default unless a migration inserted another value first (pattern: `migratePasswordPolicy` stores `account_password_max_age_days=0` on installations that already have accounts). Pick the group deliberately (`system`, `ui`, `email`); `SetSetting` would otherwise create it as `system`. |
 | 2. Validation | Existing `validate*Setting` or `boolSettings`/`intSettings` in `settings_validation.go`; or a new `validateXxxSetting(key, val) (owned bool, err error)` called from `normalizeSetting` | Fail closed; return an English message (it is shown to users — see translations below). |
 | 3. Reading | Handler code | `s.St.Setting`, `SettingBool`, `SettingInt(key, def)` — or a typed helper that falls back to a safe value on corrupt data (pattern: `idleLogoutMinutes`, `mfaGlobal`). Never call it with a transaction or rows open. |
 | 4. Public? | `server.go` → `bootstrap` | Only if the SPA needs it before login. |
