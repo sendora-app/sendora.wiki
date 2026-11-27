@@ -295,7 +295,7 @@ Administrators can add a second sign-in step for **local accounts**. Settings li
 | **Passkeys and security keys (WebAuthn)** | Up to **10** per user: Touch ID, Windows Hello, a phone passkey, YubiKey or another FIDO2 key. The stronger method: it resists phishing sites that relay codes. |
 | **Recovery codes** | **10 one-time codes**, shown **once** at enrolment. Work for both methods. |
 
-Any registered factor satisfies the second step. The TOTP secret is additionally encrypted per row in the database ([Encryption](Encryption)); recovery codes are stored only as hashes. SMS and email codes are deliberately **not** offered.
+Any registered factor satisfies the second step. The TOTP secret is protected by the database encryption (SQLCipher in the Community flavours) but not additionally encrypted per row; recovery codes are stored only as hashes. SMS and email codes are deliberately **not** offered.
 
 Switch the methods on or off with `mfa_totp_enabled` and `mfa_webauthn_enabled` (both on by default). If no method is enabled, nobody can be required to enrol.
 

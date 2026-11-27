@@ -47,7 +47,7 @@ Start with [Development setup](Development-Setup) and [Architecture](Architectur
 - Reverse shares: let guests upload to you through an invitation or open link
 - Local accounts with quotas, two-step verification (authenticator app, passkeys, security keys) and policies, password screening, maximum age and history, session overview, account disable
 - Sign-in with Microsoft Entra ID, OpenID Connect, Google and GitHub
-- Encrypted databases (SQLCipher) with every stored value of a tenant also encrypted per column under keys the tenant can rotate; encrypted share files; verified backups
+- Encrypted databases (SQLCipher) with a tenant's personal data and share details also encrypted per column under keys the tenant can rotate; encrypted share files; verified backups
 - Share files on the local disk or in S3-compatible, Azure Blob or Google Cloud Storage, always encrypted before upload, with verified migration
 - Optional multi-tenancy: many organisations on their own (sub)domains with separate encrypted databases, a platform console and bring-your-own storage
 - Cluster flavour (preview): several web and controller replicas on Kubernetes with PostgreSQL on CloudNativePG; the master key stays in the controllers, tenants can supply their own key

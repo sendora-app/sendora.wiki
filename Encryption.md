@@ -1,4 +1,4 @@
-Sendora encrypts its databases with SQLCipher, every stored value of a tenant additionally per column under keys the tenant can rotate, and share files under a key derived from the external database key.
+Sendora encrypts its databases with SQLCipher, a tenant's personal data and share details additionally per column under keys the tenant can rotate, and share files under a key derived from the external database key.
 
 The full description (key hierarchy, what is encrypted, key rotation, backups and re-keying, tenant-supplied keys in the Cluster flavour, file format) is in the repository:
 
